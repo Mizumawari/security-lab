@@ -56,6 +56,9 @@ class MutationCheck(unittest.TestCase):
                 os.symlink(Path(outside, "x.py"), Path(d, "link.py"))
                 with self.assertRaises(ValueError):
                     check(d, "link.py", "n > 0", "n >= 0", CMD)  # symlink to outside
+            os.symlink(Path(d, "gate.py"), Path(d, "inner_link.py"))
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                check(d, "inner_link.py", "n > 0", "n >= 0", CMD)  # symlink inside the project
 
     def test_cli_exit_codes(self):
         body = "    def test_zero(self):\n        self.assertFalse(allowed(0))\n"

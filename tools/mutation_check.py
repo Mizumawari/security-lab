@@ -47,8 +47,13 @@ def check(project: str | Path, rel_file: str, find: str, replace: str, cmd: list
         raise ValueError("test command is required")
     if find == replace:
         raise ValueError("--find and --replace are identical")
-    target = (root / rel_file).resolve()
-    if root not in target.parents or target.is_symlink() or not target.is_file():
+    given = root / rel_file
+    # Check the link itself before resolving: resolve() follows it, so is_symlink()
+    # on the resolved path is always False.
+    if given.is_symlink():
+        raise ValueError("--file must not be a symlink")
+    target = given.resolve()
+    if root not in target.parents or not target.is_file():
         raise ValueError("--file must be a regular file inside the project")
     text = target.read_text(encoding="utf-8")
     hits = text.count(find)
