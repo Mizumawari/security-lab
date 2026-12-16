@@ -43,6 +43,7 @@ python3 -m unittest -v
 | **02 パス境界・同一オリジン** | [path_boundary.py](path_boundary.py) / [test_path_boundary.py](test_path_boundary.py) | `os.path.realpath()` でシンボリックリンク脱出を拒否、外部 URL・`//`・`javascript:` を既定パスへ戻す |
 | **03 外部送信前の承認束縛** | [approval_gate.py](approval_gate.py) / [test_approval_gate.py](test_approval_gate.py) | 宛先・本文の正規化 SHA-256 で承認と送信を束縛（TOCTOU 防御）、`exp` 欠落・不正型は Fail-closed 拒否 |
 | **04 停止スイッチと再開世代** | [stop_switch.py](stop_switch.py) / [test_stop_switch.py](test_stop_switch.py) | 停止中の予約ジョブ・旧世代リトライを遮断し、現世代の一致なしでは再開しない |
+| **05 外部コマンドの締め切り** | [bounded_subprocess.py](bounded_subprocess.py) / [test_bounded_subprocess.py](test_bounded_subprocess.py) | 出力の読み込みと終了待ちを1つの締め切りで縛る。無出力・細切れ出力・stdout を握ったままの子プロセスでも止まらず、時間切れ・出力超過・中断時はプロセスグループごと停止する（POSIX） |
 
 ## 防御的静的監査ツール（読み取り専用）
 
@@ -54,6 +55,20 @@ python3 -B tools/static_audit.py /path/to/target-repo --json
 ```
 
 検出対象: Python AST 上の危険呼び出し（`eval`/`exec`・`shell=True`・`pickle`・安全でない `yaml.load`・`verify=False`）、GitHub Actions の未 SHA ピン留め・過剰 `permissions`・`pull_request_target`、systemd ユニットの `NoNewPrivileges`/`UMask` 欠如、シークレットパターン（値は出力せず秘匿）。
+
+## 修正がテストで守られているかを確かめる
+
+修正を1か所だけ元に戻し、テストが落ちるかを確かめるツールです（元のツリーは変更しない）。
+
+```sh
+python3 -B tools/mutation_check.py . --file path_boundary.py \
+    --find "os.path.realpath(base / user_path)" \
+    --replace "os.path.abspath(base / user_path)" \
+    -- python3 -B -m unittest test_path_boundary
+# detected: baseline_passed=True mutant_passed=False
+```
+
+判定の読み方と、監査ツールの精度の測り方は [検出器とテストの評価](docs/evaluating-detectors.md) にあります。
 
 ## 自分のプロジェクト・認可済み監査で使う
 
