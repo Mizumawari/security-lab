@@ -8,6 +8,8 @@ text files for common defensive hygiene gaps:
     overbroad `permissions:`, `pull_request_target` trigger.
   - systemd units: missing `NoNewPrivileges=true` or `UMask=0077`.
   - Secret hygiene: common token/private-key patterns (never echoes secret values).
+  - Coverage: files over MAX_FILE_BYTES are not read and are reported as
+    `audit.file_too_large` (low). Symlinks are never followed.
 
 No network access, no active probing, read-only local filesystem analysis.
 """
@@ -19,10 +21,11 @@ import ast
 import json
 import os
 import re
+import stat
 import sys
 
 SKIP_DIRS = {".git", "__pycache__", ".venv", "venv", "node_modules", ".pytest_cache"}
-MAX_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB per file cap to prevent memory exhaustion
+MAX_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB per file cap; larger files are reported as audit.file_too_large, not read
 SHA_PIN_RE = re.compile(r"@[0-9a-f]{40}(?:\s|#|$)")
 USES_RE = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)")
 SECRET_PATTERNS = (
@@ -133,28 +136,82 @@ def audit_secrets_source(rel_path: str, source: str) -> list[Finding]:
     return findings
 
 
+def _read_text_bounded(path: Path, max_file_bytes: int) -> tuple[str | None, bool]:
+    """Read a regular file without following symlinks and without reading past the cap.
+
+    Returns (text, oversize). text is None when the file is skipped (not a regular
+    file, symlink, unreadable, not UTF-8, or over the cap). oversize is True only
+    when the file was skipped because it exceeds max_file_bytes.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None, False  # includes ELOOP when the final component is a symlink
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, False
+        if st.st_size > max_file_bytes:
+            return None, True
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            data = fh.read(max_file_bytes + 1)  # bounded even if the file grows after fstat
+    except OSError:
+        return None, False
+    finally:
+        if fd != -1:
+            os.close(fd)
+    if len(data) > max_file_bytes:
+        return None, True
+    try:
+        return data.decode("utf-8"), False
+    except UnicodeDecodeError:
+        return None, False
+
+
+def _iter_candidate_files(base: Path):
+    """Yield regular-file candidates under base. Never descends into directory symlinks."""
+    for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+        current = Path(dirpath)
+        # Prune skipped dirs and directory symlinks (os.walk lists those in dirnames).
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in SKIP_DIRS and not (current / d).is_symlink()
+        )
+        for name in sorted(filenames):
+            path = current / name
+            if path.is_symlink():
+                continue  # file symlinks are never read, even if they point inside base
+            yield path
+
+
 def audit_directory(root: str | Path, max_file_bytes: int = MAX_FILE_BYTES) -> list[Finding]:
+    """Audit files under root.
+
+    Boundary rules (see README "監査範囲の境界"):
+      - Symlinks (file or directory) are never followed or read.
+      - A file whose realpath is outside the audited base is never read.
+      - Files larger than max_file_bytes are not read; instead an
+        `audit.file_too_large` (low) finding is reported so the coverage gap is
+        visible rather than silent.
+    """
     base = Path(os.path.realpath(root))
     findings: list[Finding] = []
-    for path in sorted(base.rglob("*")):
-        # Never follow symlinks (prevents crafted repos from reading files outside target tree).
-        if path.is_symlink() or not path.is_file():
-            continue
+    for path in _iter_candidate_files(base):
         rel_parts = path.relative_to(base).parts
-        if any(part in SKIP_DIRS for part in rel_parts):
-            continue
         resolved = Path(os.path.realpath(path))
         try:
             resolved.relative_to(base)
         except ValueError:
             continue
-        try:
-            if resolved.stat().st_size > max_file_bytes:
-                continue
-            text = resolved.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
         rel = path.relative_to(base).as_posix()
+        text, oversize = _read_text_bounded(path, max_file_bytes)
+        if oversize:
+            findings.append(Finding("audit.file_too_large", "low", rel, 1,
+                                    f"file exceeds {max_file_bytes} bytes; not scanned"))
+            continue
+        if text is None:
+            continue
         findings.extend(audit_secrets_source(rel, text))
         if path.suffix == ".py":
             findings.extend(audit_python_source(rel, text))

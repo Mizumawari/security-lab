@@ -41,9 +41,11 @@ python3 -m unittest -v
 | --- | --- | --- |
 | **01 ログ最小化** | [audit_event.py](audit_event.py) / [test_audit_event.py](test_audit_event.py) | 許可カテゴリ 2 項目のみを出力し、未定義値・改行・本文混入を拒否 |
 | **02 パス境界・同一オリジン** | [path_boundary.py](path_boundary.py) / [test_path_boundary.py](test_path_boundary.py) | `os.path.realpath()` でシンボリックリンク脱出を拒否、外部 URL・`//`・`javascript:` を既定パスへ戻す |
-| **03 外部送信前の承認束縛** | [approval_gate.py](approval_gate.py) / [test_approval_gate.py](test_approval_gate.py) | 宛先・本文の正規化 SHA-256 で承認と送信を束縛（TOCTOU 防御）、`exp` 欠落・不正型は Fail-closed 拒否 |
+| **03 外部送信前の承認束縛** | [approval_gate.py](approval_gate.py) / [test_approval_gate.py](test_approval_gate.py) | 宛先・本文の正規化 SHA-256 で承認と送信を束縛（TOCTOU 防御）、`exp` 欠落・不正型は Fail-closed 拒否。※チケットは1回限りではなく、期限内なら同じ内容を再送できる（下記注記） |
 | **04 停止スイッチと再開世代** | [stop_switch.py](stop_switch.py) / [test_stop_switch.py](test_stop_switch.py) | 停止中の予約ジョブ・旧世代リトライを遮断し、現世代の一致なしでは再開しない |
 | **05 外部コマンドの締め切り** | [bounded_subprocess.py](bounded_subprocess.py) / [test_bounded_subprocess.py](test_bounded_subprocess.py) | 出力の読み込みと終了待ちを1つの締め切りで縛る。無出力・細切れ出力・stdout を握ったままの子プロセスでも止まらず、時間切れ・出力超過・中断時はプロセスグループごと停止する（POSIX） |
+
+**03 の注記（1回限りではない）**　`approval_gate` の承認チケットは送信内容（宛先＋本文）に束縛されますが、使用済みの記録は持ちません。期限（`exp`）内なら、同じチケットで同じ内容を何度でも送れます。再送を防ぐ必要がある場合は、呼び出し側で一意な識別子（nonce）を払い出し、使用済みとして記録する仕組みを足してください。この教材の対象外です。
 
 ## 防御的静的監査ツール（読み取り専用）
 
@@ -55,6 +57,12 @@ python3 -B tools/static_audit.py /path/to/target-repo --json
 ```
 
 検出対象: Python AST 上の危険呼び出し（`eval`/`exec`・`shell=True`・`pickle`・安全でない `yaml.load`・`verify=False`）、GitHub Actions の未 SHA ピン留め・過剰 `permissions`・`pull_request_target`、systemd ユニットの `NoNewPrivileges`/`UMask` 欠如、シークレットパターン（値は出力せず秘匿）。
+
+### 監査範囲の境界
+
+- **シンボリックリンクは読まない**：ファイル・ディレクトリとも、シンボリックリンクはたどらず読みません（リンク先が監査対象の内側でも同じ）。加えて、実体パス（`realpath`）が監査対象ディレクトリの外にあるファイルは読みません。細工したリポジトリから対象外のファイルを読ませる経路を塞ぐためです。対象ディレクトリ自体をリンクで渡した場合は、最初に一度だけ実体へ解決します。
+- **1ファイルの上限は 2 MiB**（`MAX_FILE_BYTES`）：上限を超えるファイルは読まずに、`audit.file_too_large`（low）を所見として出します。黙ってスキップすると、水増しで秘密を隠したファイルを見落としても気づけないためです。読み込み自体も上限＋1バイトで打ち切るので、検査中にファイルが伸びてもメモリを使い切りません。`--fail-on low` で上限超過も失敗扱いにできます。
+- **`ci.overbroad_permissions` は `write-all` だけを検出します**：`contents: write` などの個別の書き込み権限は対象外です。個別権限が最小になっているかは [変更前の確認表](docs/review.md) で人が確認してください。
 
 ## 修正がテストで守られているかを確かめる
 

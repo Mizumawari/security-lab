@@ -2,6 +2,11 @@
 
 Binds a human approval token to the canonical SHA-256 digest of the exact outbound
 payload (destination + body). Any modification between approval and send is rejected.
+
+Scope note: a ticket is payload-bound but NOT single-use. Within its expiry window the
+same ticket verifies the same payload any number of times (no nonce / used-ticket
+store). Callers that need replay protection must add a one-time nonce and record its
+consumption themselves; that is outside this lab.
 """
 
 from dataclasses import dataclass
