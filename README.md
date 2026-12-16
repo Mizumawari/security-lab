@@ -33,10 +33,34 @@ python3 -m unittest -v
 
 この例が扱うのは集計用イベントの文字列化だけです。アクセス制御、記録内容の真偽、既存ログの無害化、改ざん防止は対象外です。呼び出し側で例外時に入力全体を記録すると保護が失われます。実運用では追跡に必要な項目と保持期間を用途ごとに決めてください。
 
-## 自分のプロジェクトで使う
+## 02〜04　追加の防御教材（合成・オフライン）
+
+すべて Python 3.11+ 標準ライブラリのみで動作し、回帰テストと対になっています。
+
+| 教材 | ファイル / テスト | 保ちたい防御上の性質 |
+| --- | --- | --- |
+| **01 ログ最小化** | [audit_event.py](audit_event.py) / [test_audit_event.py](test_audit_event.py) | 許可カテゴリ 2 項目のみを出力し、未定義値・改行・本文混入を拒否 |
+| **02 パス境界・同一オリジン** | [path_boundary.py](path_boundary.py) / [test_path_boundary.py](test_path_boundary.py) | `os.path.realpath()` でシンボリックリンク脱出を拒否、外部 URL・`//`・`javascript:` を既定パスへ戻す |
+| **03 外部送信前の承認束縛** | [approval_gate.py](approval_gate.py) / [test_approval_gate.py](test_approval_gate.py) | 宛先・本文の正規化 SHA-256 で承認と送信を束縛（TOCTOU 防御）、`exp` 欠落・不正型は Fail-closed 拒否 |
+| **04 停止スイッチと再開世代** | [stop_switch.py](stop_switch.py) / [test_stop_switch.py](test_stop_switch.py) | 停止中の予約ジョブ・旧世代リトライを遮断し、現世代の一致なしでは再開しない |
+
+## 防御的静的監査ツール（読み取り専用）
+
+自分の管理するリポジトリや認可済みスコープ内のソースコードを読み取り専用で静的検査するツールです（外部通信・攻撃実行なし）。
+
+```sh
+python3 -B tools/static_audit.py . --fail-on high
+python3 -B tools/static_audit.py /path/to/target-repo --json
+```
+
+検出対象: Python AST 上の危険呼び出し（`eval`/`exec`・`shell=True`・`pickle`・安全でない `yaml.load`・`verify=False`）、GitHub Actions の未 SHA ピン留め・過剰 `permissions`・`pull_request_target`、systemd ユニットの `NoNewPrivileges`/`UMask` 欠如、シークレットパターン（値は出力せず秘匿）。
+
+## 自分のプロジェクト・認可済み監査で使う
 
 - [変更前の確認表](docs/review.md) で権限、ログ、外部送信、停止手順を確認する。
+- [認可済み監査・バグバウンティ防御ガイド](docs/authorized-audit-guide.md) で安全境界・静的監査・責任ある開示（CVD）の手順を確認する。
+- [脅威モデルテンプレート](templates/threat-model.md) / [指摘レポートテンプレート](templates/finding-report.md) を非公開の調査作業にコピーして使う。
 - [参加手順](AGENTS.md) に沿って改善案と合成データの回帰テストを提案する。
 - 未公開の問題は [非公開の連絡手順](SECURITY.md) を確認する。
 
-今後の教材候補は、読み取り専用の権限設計、外部送信前の人間による承認、停止後のジョブ再開条件です。
+コードおよび文書は [Apache License 2.0](LICENSE) の下で公開しています。
