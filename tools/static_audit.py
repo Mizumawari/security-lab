@@ -17,10 +17,12 @@ from pathlib import Path
 import argparse
 import ast
 import json
+import os
 import re
 import sys
 
 SKIP_DIRS = {".git", "__pycache__", ".venv", "venv", "node_modules", ".pytest_cache"}
+MAX_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB per file cap to prevent memory exhaustion
 SHA_PIN_RE = re.compile(r"@[0-9a-f]{40}(?:\s|#|$)")
 USES_RE = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)")
 SECRET_PATTERNS = (
@@ -131,20 +133,28 @@ def audit_secrets_source(rel_path: str, source: str) -> list[Finding]:
     return findings
 
 
-def audit_directory(root: str | Path) -> list[Finding]:
-    base = Path(root).resolve()
+def audit_directory(root: str | Path, max_file_bytes: int = MAX_FILE_BYTES) -> list[Finding]:
+    base = Path(os.path.realpath(root))
     findings: list[Finding] = []
     for path in sorted(base.rglob("*")):
-        if not path.is_file():
+        # Never follow symlinks (prevents crafted repos from reading files outside target tree).
+        if path.is_symlink() or not path.is_file():
             continue
         rel_parts = path.relative_to(base).parts
         if any(part in SKIP_DIRS for part in rel_parts):
             continue
-        rel = path.relative_to(base).as_posix()
+        resolved = Path(os.path.realpath(path))
         try:
-            text = path.read_text(encoding="utf-8")
+            resolved.relative_to(base)
+        except ValueError:
+            continue
+        try:
+            if resolved.stat().st_size > max_file_bytes:
+                continue
+            text = resolved.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
+        rel = path.relative_to(base).as_posix()
         findings.extend(audit_secrets_source(rel, text))
         if path.suffix == ".py":
             findings.extend(audit_python_source(rel, text))

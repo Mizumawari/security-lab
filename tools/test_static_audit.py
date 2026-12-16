@@ -69,6 +69,26 @@ class TestStaticAudit(unittest.TestCase):
             (p / "ok.py").write_text("x = 1 + 2\n", encoding="utf-8")
             self.assertEqual(audit_directory(p), [])
 
+    def test_audit_directory_skips_symlinks_pointing_outside(self):
+        import os
+        with tempfile.TemporaryDirectory() as outer, tempfile.TemporaryDirectory() as repo:
+            outside = Path(outer) / "fake_key.pem"
+            outside.write_text("-----BEGIN " + "PRIVATE KEY-----\nDEMO\n", encoding="utf-8")
+            link = Path(repo) / "innocent.txt"
+            try:
+                os.symlink(outside, link)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks unavailable in this environment")
+            self.assertEqual(audit_directory(repo), [])
+
+    def test_audit_directory_skips_files_over_size_cap(self):
+        with tempfile.TemporaryDirectory() as repo:
+            big = Path(repo) / "big.py"
+            big.write_text("# " + ("x" * 2048) + "\neval('1+1')\n", encoding="utf-8")
+            # Under small cap, file is skipped; under default cap, eval() is detected.
+            self.assertEqual(audit_directory(repo, max_file_bytes=512), [])
+            self.assertEqual([f.rule for f in audit_directory(repo)], ["py.dynamic_exec"])
+
 
 if __name__ == "__main__":
     unittest.main()
