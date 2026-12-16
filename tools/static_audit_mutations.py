@@ -10,7 +10,8 @@ protects this specific guard.
   python3 -B tools/static_audit_mutations.py          # all entries
   python3 -B tools/static_audit_mutations.py M04 M11  # selected entries
 
-Exit 0 only if every selected entry is `detected`. Results are recorded in
+Exit 0 only if every selected entry is `detected`; an unknown id exits 2
+before anything runs (so a typo cannot report "0/0 detected" and pass). Results are recorded in
 docs/static-audit-mutations.md together with the commit they were measured on.
 """
 from __future__ import annotations
@@ -25,6 +26,7 @@ TARGET = "tools/static_audit.py"
 T = "tools.test_static_audit."
 B = T + "TestAuditTreeBoundary."
 C = T + "TestCliExitCodes."
+S = T + "TestTargetSuppression."
 
 # (id, guard, find, replace, detecting test)
 MUTATIONS: list[tuple[str, str, str, str, str]] = [
@@ -120,11 +122,32 @@ MUTATIONS: list[tuple[str, str, str, str, str]] = [
      'data.decode("utf-8", errors="replace")',
      'data.decode("utf-8", errors="ignore")[:0]',
      B + "test_secret_in_non_utf8_file_is_still_detected"),
+    ("M24", "target-side audit:ignore-secret not trusted by default",
+     "            if trust_suppressions:\n                if trusted is not None:",
+     "            if True:\n                if trusted is not None:",
+     S + "test_default_does_not_trust_marker_and_reports_gap"),
+    ("M25", "suppressed match keeps the matched rule's severity",
+     "sev = max((s for _r, s in matched), key=SEVERITY_RANK.__getitem__)",
+     'sev = "low"',
+     S + "test_marking_never_weakens_severity_gate"),
+    ("M26", "audit.suppressed_secret counted as a coverage gap",
+     '    "audit.suppressed_secret",     # secret match',
+     '    "audit.unused_placeholder",    # secret match',
+     S + "test_strict_fails_on_suppressed_secret"),
+    ("M27", "opt-in suppressions are listed, not dropped",
+     'trusted.append(f"{rel_path}:{idx}")',
+     "pass",
+     S + "test_opt_in_honors_marker_and_lists_it"),
 ]
 
 
 def main(argv: list[str]) -> int:
     root = Path(__file__).resolve().parents[1]
+    known = {m[0] for m in MUTATIONS}
+    unknown = [a for a in argv if a not in known]
+    if unknown:
+        print(f"error: unknown mutation id(s): {', '.join(unknown)}", file=sys.stderr)
+        return 2
     selected = [m for m in MUTATIONS if not argv or m[0] in argv]
     failed = 0
     for mid, guard, find, replace, test in selected:

@@ -612,5 +612,116 @@ class TestCliExitCodes(unittest.TestCase):
             self.assertEqual((data["unaudited_count"], data["coverage_complete"]), (1, False))
 
 
+# Built by concatenation so this test file itself never carries the marker.
+MARKER = "audit:" + "ignore-secret"
+FAKE_TOKEN = "ghp" + "_" + "A" * 36  # synthetic, matches secret.github_token
+
+
+class TestTargetSuppression(unittest.TestCase):
+    """The audited target's own audit:ignore-secret markers are not trusted by default.
+
+    Expected values follow README: by default a match on a marked line is the
+    coverage gap audit.suppressed_secret with the matched rule's severity; only
+    --trust-suppressions skips the line, and then it is listed, not dropped.
+    """
+
+    def _run(self, *argv):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = sa.main(list(argv))
+        return code, buf.getvalue()
+
+    def _repo(self, text):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        Path(d.name, "fixture.py").write_text(text, encoding="utf-8")
+        return d.name
+
+    # --- normal: no marker ---------------------------------------------------
+    def test_unmarked_secret_is_detected(self):
+        findings = audit_secrets_source("a.py", f"t = '{FAKE_TOKEN}'\n")
+        self.assertEqual([(f.rule, f.severity, f.line) for f in findings], [("secret.github_token", "high", 1)])
+        self.assertNotIn(FAKE_TOKEN, repr(findings))
+        repo = self._repo(f"t = '{FAKE_TOKEN}'\n")
+        self.assertEqual(self._run(repo, "--fail-on", "high", "--strict")[0], 1)
+
+    def test_marker_on_a_line_without_a_match_is_nothing(self):
+        self.assertEqual(audit_secrets_source("a.py", f"x = 1  # {MARKER}\n"), [])
+        repo = self._repo(f"x = 1  # {MARKER}\n")
+        self.assertEqual(self._run(repo, "--fail-on", "high", "--strict")[0], 0)
+
+    # --- default: marker not trusted ---------------------------------------
+    def test_default_does_not_trust_marker_and_reports_gap(self):
+        src = f"t = '{FAKE_TOKEN}'  # {MARKER}\nk = 1\n"
+        trusted: list[str] = []
+        findings = audit_secrets_source("a.py", src, trusted=trusted)
+        self.assertEqual([(f.rule, f.line) for f in findings], [("audit.suppressed_secret", 1)])
+        self.assertTrue(sa.is_gap(findings[0]))
+        self.assertEqual(trusted, [])
+        self.assertNotIn(FAKE_TOKEN, repr(findings))
+        result = sa.audit_tree(self._repo(src))
+        self.assertEqual([(f.rule, f.path) for f in result.gaps], [("audit.suppressed_secret", "fixture.py")])
+        self.assertEqual(result.trusted_suppressions, [])
+
+    def test_marking_never_weakens_severity_gate(self):
+        # Same exit as the unmarked line: the marker buys the target nothing by default.
+        repo = self._repo(f"t = '{FAKE_TOKEN}'  # {MARKER}\n")
+        self.assertEqual(self._run(repo, "--fail-on", "high")[0], 1)
+        self.assertEqual(audit_secrets_source("a.py", f"t = '{FAKE_TOKEN}'  # {MARKER}\n")[0].severity, "high")
+
+    # --- strict --------------------------------------------------------------
+    def test_strict_fails_on_suppressed_secret(self):
+        import json
+        repo = self._repo(f"t = '{FAKE_TOKEN}'  # {MARKER}\n")
+        code, out = self._run(repo, "--strict")
+        self.assertEqual(code, 3)
+        self.assertIn("NOT audited", out)
+        code, out = self._run(repo, "--json", "--strict")
+        data = json.loads(out)
+        self.assertEqual(code, 3)
+        self.assertEqual((data["unaudited_count"], data["coverage_complete"]), (1, False))
+        self.assertEqual((data["suppressions_trusted"], data["trusted_suppressions"]), (False, []))
+        # Severity gate is checked first (README exit-code table).
+        self.assertEqual(self._run(repo, "--fail-on", "high", "--strict")[0], 1)
+
+    # --- explicit opt-in -----------------------------------------------------
+    def test_opt_in_honors_marker_and_lists_it(self):
+        import json
+        src = f"t = '{FAKE_TOKEN}'  # {MARKER}\n"
+        trusted: list[str] = []
+        self.assertEqual(audit_secrets_source("a.py", src, trust_suppressions=True, trusted=trusted), [])
+        self.assertEqual(trusted, ["a.py:1"])
+        repo = self._repo(src)
+        result = sa.audit_tree(repo, trust_suppressions=True)
+        self.assertEqual((result.findings, result.trusted_suppressions), ([], ["fixture.py:1"]))
+        code, out = self._run(repo, "--fail-on", "high", "--strict", "--trust-suppressions")
+        self.assertEqual(code, 0)
+        self.assertIn("fixture.py:1", out)
+        data = json.loads(self._run(repo, "--json", "--strict", "--trust-suppressions")[1])
+        self.assertEqual((data["coverage_complete"], data["suppressions_trusted"], data["trusted_suppressions"]),
+                         (True, True, ["fixture.py:1"]))
+
+    def test_opt_in_does_not_hide_unmarked_secrets(self):
+        repo = self._repo(f"a = '{FAKE_TOKEN}'  # {MARKER}\nb = '{FAKE_TOKEN}'\n")
+        result = sa.audit_tree(repo, trust_suppressions=True)
+        self.assertEqual([(f.rule, f.line) for f in result.findings], [("secret.github_token", 2)])
+
+
+class TestGapRuleCatalogue(unittest.TestCase):
+    def test_every_audit_rule_in_the_source_is_a_gap_rule(self):
+        import re
+        source = Path(sa.__file__).read_text(encoding="utf-8")
+        used = set(re.findall(r'"(audit\.[a-z_]+)"', source))
+        self.assertTrue(used)
+        self.assertEqual(used, set(sa.GAP_RULES))
+        self.assertTrue(all(r.startswith("audit.") for r in sa.GAP_RULES))
+
+    def test_every_gap_rule_is_documented_in_readme(self):
+        readme = (Path(sa.__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+        for rule in sa.GAP_RULES:
+            with self.subTest(rule=rule):
+                self.assertTrue(f"`{rule}`" in readme, f"{rule} missing from README")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -60,12 +60,42 @@ python3 -B tools/static_audit.py /path/to/target-repo --json --strict
 
 検出対象: Python AST 上の危険呼び出し（`eval`/`exec`・`shell=True`・`pickle`・安全でない `yaml.load`・`verify=False`）、GitHub Actions の未 SHA ピン留め・過剰 `permissions`・`pull_request_target`、systemd ユニットの `NoNewPrivileges`/`UMask` 欠如、シークレットパターン（値は出力せず秘匿）。
 
-| 終了コード | 意味 |
+判定は次の順に行い、最初に当てはまったものが終了コードになります。
+
+| 順 | 終了コード | 条件 |
+| --- | --- | --- |
+| 1 | 2 | 引数の誤り、または監査対象ディレクトリを開けない・`fstat` できない |
+| 2 | 1 | `--fail-on` 指定時に、その基準以上の重大度の所見（未監査の `audit.*` を含む）が1件以上ある |
+| 3 | 3 | `--strict` 指定時に、未監査（下記の `audit.*`）が1件以上ある |
+| 4 | 0 | 上のどれにも当たらない |
+
+したがって `--fail-on` と `--strict` を両方付けたとき、未監査があっても基準以上の所見があれば終了コードは 3 ではなく 1 です。終了コード 0 は「`--fail-on` の基準に達する所見がなく、かつ `--strict` 指定時は未監査が0件」を意味します。未監査の件数は、終了コードではなく出力の `COVERAGE:` 行、または `--json` の `unaudited_count`・`coverage_complete` で確かめてください。
+
+`--json` のカバレッジ項目:
+
+| 項目 | 意味 |
 | --- | --- |
-| 0 | `--fail-on` の基準に達する所見なし（`--strict` 時は、未監査もなし） |
-| 1 | `--fail-on` の基準以上の所見あり（`--strict` より優先） |
-| 2 | 引数の誤り、または監査対象ディレクトリを開けない・`fstat` できない |
-| 3 | `--strict` 指定時に、監査できなかった箇所（下記の `audit.*`）がある |
+| `unaudited_count` | 未監査所見（`audit.*`）の件数。方針による除外は数えない |
+| `coverage_complete` | `unaudited_count` が 0 のとき `true`。方針による除外（下記）があっても `true` になりうる |
+| `skipped_symlinks` | 方針により読まなかったシンボリックリンクの一覧 |
+| `suppressions_trusted` | `--trust-suppressions` を指定したか |
+| `trusted_suppressions` | `--trust-suppressions` で抑止を認めた行（`パス:行`）の一覧。既定では常に空 |
+
+**「未監査」と「方針による除外」の区別**　この README で「未監査」と言うのは、監査範囲に入っていたのに中身を検査できなかった、または検査結果を確定できなかった箇所で、必ず `audit.*` 所見として出ます。これに対して、次の3つは「方針による除外」で、`audit.*` には数えず、`--strict` でも失敗しません。除外であることは出力で分かるようにしています。
+
+- 名前で除外するディレクトリ・ファイル（`.git` など、下記）：一覧もしない
+- ルートより下のシンボリックリンク：読まず、件数と `skipped_symlinks` に出す
+- `--trust-suppressions` を明示したときの `audit:ignore-secret` 付きの行：秘密パターンを報告せず、`NOTE:` 行と `trusted_suppressions` に出す
+
+### 監査対象側の抑止印（`audit:ignore-secret`）
+
+秘密パターンに一致した行に `audit:ignore-secret` と書いてあっても、**既定ではこの印を信用しません。** 印は監査される側が書いたもので、第三者監査では対象自身が検査を黙らせる手段になるためです。既定では、印の付いた行で一致した秘密パターンを `audit.suppressed_secret`（未監査）として報告します。重大度は一致したルールの重大度（現在の秘密パターンはすべて high）をそのまま引き継ぐので、印を付けても付けない場合より結果が緩くなることはありません（`--fail-on high` なら終了コード 1、`--strict` だけなら 3）。値は出力しません。
+
+自分のリポジトリのテスト用フィクスチャのように、監査する側が印を確認済みで信用してよい場合だけ、`--trust-suppressions` を付けます。このときは従来どおりその行を秘密パターンの検査から外し、未監査にも数えませんが、外した行を一覧に出します。印は行単位で、印のない行の秘密は通常どおり検出します。印が付いていても秘密パターンに一致しない行は、何も報告しません。
+
+```sh
+python3 -B tools/static_audit.py . --fail-on high --strict --trust-suppressions  # 自分のフィクスチャを確認済みのときだけ
+```
 
 ### 監査範囲の境界
 
@@ -76,7 +106,7 @@ python3 -B tools/static_audit.py /path/to/target-repo --json --strict
 - **別のファイルシステム**：ディレクトリと通常ファイルの両方について、`lstat` のデバイス番号（`st_dev`）をルートと比べ、違えば `audit.other_filesystem` として入らず・読みません。特殊ファイルとシンボリックリンクはもともと開かないので、この比較の対象外です。同じファイルシステム上の bind mount はデバイス番号が同じなので見分けられません。
 - **保証しないこと**：監査の実行中に、ローカルの攻撃者が項目を移動・差し替える競合（TOCTOU）は防げません。開いた項目ごとに、開く前の `lstat` と開いた後の `fstat` の同一性（デバイス番号・inode）を比べ、違えばその項目を読まず・その下をたどらずに報告します。ただしこれは一部の競合を検知するだけで、防止の保証ではありません。
 - **OS の機能が足りないとき**：`dir_fd` や `O_NOFOLLOW` が使えない環境では、弱いたどり方に切り替えず、何も読まずに `audit.boundary_unsupported` を出します。
-- **未監査は所見として出す**：読めなかった・読まなかった箇所は、黙って飛ばさずに `audit.*`（low）を出します。重大度とは独立に扱うため、`--fail-on high` では失敗になりません。`--strict` を付けると、1件でもあれば終了コード 3 で失敗します。
+- **未監査は所見として出す**：読めなかった・読まなかった箇所は、黙って飛ばさずに `audit.*` を出します。重大度は `audit.suppressed_secret` を除いて low なので、`--fail-on high` だけでは失敗になりません。`--strict` を付けると、未監査が1件でもあれば失敗します（終了コードは上の表の順で決まり、`--fail-on` の基準以上の所見もあれば 1、なければ 3）。
 
 | 所見 | 何が起きたか | 方針 |
 | --- | --- | --- |
@@ -90,6 +120,7 @@ python3 -B tools/static_audit.py /path/to/target-repo --json --strict
 | `audit.too_deep` | 128 段を超える深さのディレクトリ | 入らない |
 | `audit.not_parsed` | Python として構文解析できない | 秘密パターンの検査はするが、`py.*` の検査はしていない |
 | `audit.boundary_unsupported` | OS が上記のたどり方に対応していない | 何も読まない |
+| `audit.suppressed_secret` | 監査対象が `audit:ignore-secret` を付けた行で秘密パターンに一致した（`--trust-suppressions` なしのとき） | 対象側の抑止を信用せず、一致したルールの重大度のまま未監査として報告する |
 
 **上限超過は、秘密の有無を判定していません。** `audit.file_too_large` は「そのファイルの中身を見ていない」という意味です。2 MiB を超える水増しで秘密を隠したファイルは、`--fail-on high` だけでは通過します。第三者のリポジトリでは `--strict` を付けてください。なお、UTF-8 として読めないファイルも、秘密パターン（ASCII）の検査は行います。`.git`・`__pycache__`・`.venv`・`venv`・`node_modules`・`.pytest_cache` という名前の項目（ディレクトリ・ファイルとも）は監査範囲外で、中に入らず一覧もしません。範囲外なので `audit.*` にも数えません（`.git` 内の履歴に残った秘密は、`--strict` が通っても検査されていません）。
 

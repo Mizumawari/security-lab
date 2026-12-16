@@ -9,13 +9,15 @@ python3 -B tools/static_audit_mutations.py        # 全件
 python3 -B tools/static_audit_mutations.py M07    # 1件だけ
 ```
 
+存在しない ID を指定すると、何も実行せずに終了コード 2 で止まります（打ち間違いで「0/0 detected・終了コード 0」にならないように）。
+
 各変異は [tools/mutation_check.py](../tools/mutation_check.py) で一時コピーに1か所だけ適用し、**表に書いた1つのテストだけ**を実行します。`detected` は「元のコードでそのテストが合格し、変異後に不合格」という意味です。全件 `detected` のときだけ終了コード 0 です。元のツリーは変更しません。
 
 変異の文字列が `static_audit.py` にちょうど1回あること、対応テストが実在することは、[tools/test_static_audit_mutations.py](../tools/test_static_audit_mutations.py) が通常のテストの中で毎回確かめます（変異の実行そのものは通常のテストでは行いません）。
 
-## 結果（2026-12-16、Linux・Python 3.12.3、この表を追加したコミットのツリーで実測）
+## 結果（2026-12-16、Linux・Python 3.12.3、M24〜M27 を追加したコミットのツリーで実測）
 
-**23/23 detected**
+**27/27 detected**
 
 | ID | 守っている性質 | 変異（find → replace） | 検出したテスト（`tools.test_static_audit.`） | 判定 |
 | --- | --- | --- | --- | --- |
@@ -42,6 +44,10 @@ python3 -B tools/static_audit_mutations.py M07    # 1件だけ
 | M21 | --strict exits non-zero on gaps | `if args.strict and gaps:` → `if False:` | `TestCliExitCodes.test_oversize_secret_passes_severity_gate_but_fails_strict` | detected |
 | M22 | --strict exit code is the documented 3 | `EXIT_OK, EXIT_FINDINGS, EXIT_USAGE, EXIT_UNAUDITED = 0, 1…` → `EXIT_OK, EXIT_FINDINGS, EXIT_USAGE, EXIT_UNAUDITED = 0, 1…` | `TestCliExitCodes.test_oversize_secret_passes_severity_gate_but_fails_strict` | detected |
 | M23 | non-UTF-8 bytes still scanned for secrets | `data.decode("utf-8", errors="replace")` → `data.decode("utf-8", errors="ignore")[:0]` | `TestAuditTreeBoundary.test_secret_in_non_utf8_file_is_still_detected` | detected |
+| M24 | target-side audit:ignore-secret not trusted by default | `if trust_suppressions:` → `if True:`（抑止印を既定で信用する） | `TestTargetSuppression.test_default_does_not_trust_marker_and_reports_gap` | detected |
+| M25 | suppressed match keeps the matched rule's severity | `sev = max((s for _r, s in matched), key=SEVERITY_RANK.__getitem__)` → `sev = "low"` | `TestTargetSuppression.test_marking_never_weakens_severity_gate` | detected |
+| M26 | audit.suppressed_secret counted as a coverage gap | `GAP_RULES` の `"audit.suppressed_secret",` → `"audit.unused_placeholder",` | `TestTargetSuppression.test_strict_fails_on_suppressed_secret` | detected |
+| M27 | opt-in suppressions are listed, not dropped | `trusted.append(f"{rel_path}:{idx}")` → `pass` | `TestTargetSuppression.test_opt_in_honors_marker_and_lists_it` | detected |
 
 ## この記録で言えること・言えないこと
 

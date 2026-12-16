@@ -34,20 +34,24 @@ Threat model and what is (and is not) guaranteed -- see README "監査範囲の�
   catches some races and is detection, not prevention.
 
   Anything that could not be audited is reported as an `audit.*` gap finding
-  (severity low) instead of being skipped silently. `--strict` exits non-zero
-  when any gap exists, independent of `--fail-on`. Gaps include: files over the
+  (severity low, except audit.suppressed_secret) instead of being skipped
+  silently. `--strict` exits 3 when any gap exists; the `--fail-on` severity
+  gate is checked first and exits 1 if it trips. Gaps include: files over the
   size cap (not scanned, so the presence of secrets is UNKNOWN), special files
   (FIFO/device/socket), hard-linked files (st_nlink > 1; never read), size or
   identity changes during the scan, unreadable entries (including failed
   open/fstat/list/read), other filesystems, excessive depth, unparsable Python,
-  and missing OS support for the dir_fd traversal (then nothing is read and the
-  whole tree is reported as a gap). Symlinks are skipped by policy (never read)
-  and listed, but are not gaps. Failure to open or fstat the root itself is an
-  error (CLI exit 2), not a gap.
+  missing OS support for the dir_fd traversal (then nothing is read and the
+  whole tree is reported as a gap), and secret-pattern matches on lines the
+  target marked `audit:ignore-secret` (the target's own claim is not trusted by
+  default; the gap keeps the matched rule's severity). Policy exclusions are NOT
+  gaps: symlinks (never read, listed), SKIP_DIRS names (never entered), and --
+  only with the explicit `--trust-suppressions` opt-in -- marked lines (listed).
+  Failure to open or fstat the root itself is an error (CLI exit 2), not a gap.
 
 No network access, no active probing, read-only local filesystem analysis.
 """
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 import argparse
 import ast
@@ -161,20 +165,45 @@ def audit_systemd_source(rel_path: str, source: str) -> list[Finding]:
     return findings
 
 
-def audit_secrets_source(rel_path: str, source: str) -> list[Finding]:
+SUPPRESS_MARKER = "audit:ignore-secret"
+
+
+def audit_secrets_source(rel_path: str, source: str, trust_suppressions: bool = False,
+                         trusted: list[str] | None = None) -> list[Finding]:
+    """Secret-pattern findings for one file (values are never echoed).
+
+    A line carrying SUPPRESS_MARKER is a claim made by the audited target itself,
+    so by default it is NOT trusted: a pattern match on such a line is reported as
+    the coverage gap `audit.suppressed_secret`, keeping the severity of the
+    strongest matched rule (so marking a line never makes the result weaker than
+    not marking it). Only with trust_suppressions=True (the auditor's explicit
+    opt-in, CLI `--trust-suppressions`) is the line skipped; it is then recorded
+    as "rel_path:line" in `trusted` (if given), never silently dropped.
+    """
     findings: list[Finding] = []
     for idx, line in enumerate(source.splitlines(), start=1):
-        if "audit:ignore-secret" in line:
+        matched = [(rule, sev) for rule, sev, pat in SECRET_PATTERNS if pat.search(line)]
+        if not matched:
             continue
-        for rule, sev, pat in SECRET_PATTERNS:
-            if pat.search(line):
-                findings.append(Finding(rule, sev, rel_path, idx, "potential secret pattern detected (value redacted)"))
+        if SUPPRESS_MARKER in line:
+            if trust_suppressions:
+                if trusted is not None:
+                    trusted.append(f"{rel_path}:{idx}")
+                continue
+            sev = max((s for _r, s in matched), key=SEVERITY_RANK.__getitem__)
+            findings.append(Finding("audit.suppressed_secret", sev, rel_path, idx,
+                                    f"{', '.join(r for r, _s in matched)} match on a line marked {SUPPRESS_MARKER}; "
+                                    "target-side suppression not trusted by default, not verified (value redacted)"))
+            continue
+        for rule, sev in matched:
+            findings.append(Finding(rule, sev, rel_path, idx, "potential secret pattern detected (value redacted)"))
     return findings
 
 
 # --- Coverage gaps ("unaudited") -------------------------------------------------
 # Every rule below means "this part of the tree was NOT (fully) audited". They are
-# independent of severity: `--strict` fails on any of them.
+# independent of severity: `--strict` fails on any of them. All are severity low
+# except audit.suppressed_secret, which keeps the matched secret rule's severity.
 GAP_RULES = frozenset({
     "audit.file_too_large",        # over the cap: not scanned, secrets unknown
     "audit.special_file",          # FIFO / char or block device / socket
@@ -186,6 +215,7 @@ GAP_RULES = frozenset({
     "audit.too_deep",              # directory nesting over MAX_DEPTH
     "audit.not_parsed",            # Python source not parsable: py.* not applied
     "audit.boundary_unsupported",  # OS lacks dir_fd/O_NOFOLLOW: nothing read
+    "audit.suppressed_secret",     # secret match on a target-suppressed line (not trusted by default)
 })
 MAX_DEPTH = 128
 _READ_CHUNK = 64 * 1024
@@ -199,6 +229,7 @@ def is_gap(f: "Finding") -> bool:
 class AuditResult:
     findings: list[Finding]
     skipped_symlinks: list[str]
+    trusted_suppressions: list[str] = field(default_factory=list)
 
     @property
     def gaps(self) -> list[Finding]:
@@ -255,8 +286,9 @@ def _read_bounded(fd: int, limit: int) -> bytes:
     return b"".join(chunks)
 
 
-def _scan_text(rel: str, rel_parts: tuple[str, ...], text: str) -> list[Finding]:
-    findings = audit_secrets_source(rel, text)
+def _scan_text(rel: str, rel_parts: tuple[str, ...], text: str, trust_suppressions: bool = False,
+               trusted: list[str] | None = None) -> list[Finding]:
+    findings = audit_secrets_source(rel, text, trust_suppressions, trusted)
     name = rel_parts[-1]
     if name.endswith(".py"):
         findings.extend(audit_python_source(rel, text))
@@ -269,10 +301,12 @@ def _scan_text(rel: str, rel_parts: tuple[str, ...], text: str) -> list[Finding]
 
 
 class _Walker:
-    def __init__(self, max_file_bytes: int):
+    def __init__(self, max_file_bytes: int, trust_suppressions: bool = False):
         self.cap = max_file_bytes
+        self.trust_suppressions = trust_suppressions
         self.findings: list[Finding] = []
         self.skipped_symlinks: list[str] = []
+        self.trusted_suppressions: list[str] = []
 
     def gap(self, rule: str, rel: str, message: str) -> None:
         self.findings.append(Finding(rule, "low", rel, 1, message))
@@ -365,20 +399,22 @@ class _Walker:
             self.gap("audit.size_mismatch", rel,
                      f"read {len(data)} bytes but fstat reported {st.st_size}; result may be incomplete")
         # Secret patterns are ASCII, so undecodable bytes must not hide them.
-        self.findings.extend(_scan_text(rel, parts, data.decode("utf-8", errors="replace")))
+        self.findings.extend(_scan_text(rel, parts, data.decode("utf-8", errors="replace"),
+                                       self.trust_suppressions, self.trusted_suppressions))
 
 
 def _errname(e: OSError) -> str:
     return errno.errorcode.get(e.errno or 0, "error")
 
 
-def audit_tree(root: str | Path, max_file_bytes: int = MAX_FILE_BYTES) -> AuditResult:
+def audit_tree(root: str | Path, max_file_bytes: int = MAX_FILE_BYTES,
+               trust_suppressions: bool = False) -> AuditResult:
     """Audit files under root; see the module docstring for the boundary contract."""
-    walker = _Walker(max_file_bytes)
+    walker = _Walker(max_file_bytes, trust_suppressions)
     if not _boundary_supported():
         walker.gap("audit.boundary_unsupported", ".",
                    "OS lacks dir_fd/O_NOFOLLOW support; nothing was read (no weaker fallback)")
-        return AuditResult(walker.findings, walker.skipped_symlinks)
+        return AuditResult(walker.findings, walker.skipped_symlinks, walker.trusted_suppressions)
     # Root exception (documented above): symlinks in the target path are followed here, once.
     base = os.path.realpath(root)
     fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
@@ -386,7 +422,7 @@ def audit_tree(root: str | Path, max_file_bytes: int = MAX_FILE_BYTES) -> AuditR
         walker.walk(fd, (), _fstat(fd).st_dev)
     finally:
         os.close(fd)
-    return AuditResult(walker.findings, walker.skipped_symlinks)
+    return AuditResult(walker.findings, walker.skipped_symlinks, walker.trusted_suppressions)
 
 
 def audit_directory(root: str | Path, max_file_bytes: int = MAX_FILE_BYTES) -> list[Finding]:
@@ -413,11 +449,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fail-on", choices=("low", "medium", "high"), default=None,
                         help="Exit 1 if any finding meets or exceeds this severity")
     parser.add_argument("--strict", action="store_true",
-                        help="Exit 3 if anything could not be audited (audit.* gaps), regardless of severity")
+                        help="Exit 3 if anything could not be audited (audit.* gaps) and the --fail-on gate "
+                             "did not already exit 1")
+    parser.add_argument("--trust-suppressions", action="store_true",
+                        help=f"Honor the target's own '{SUPPRESS_MARKER}' markers (skip those lines). Default: not "
+                             "trusted; matches on marked lines are reported as audit.suppressed_secret gaps")
     args = parser.parse_args(argv)
 
     try:
-        result = audit_tree(args.target)
+        result = audit_tree(args.target, trust_suppressions=args.trust_suppressions)
     except OSError as e:
         print(f"error: cannot open target directory ({_errname(e)})", file=sys.stderr)
         return EXIT_USAGE
@@ -426,7 +466,9 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"target": str(Path(args.target)), "count": len(findings),
                           "findings": [asdict(f) for f in findings],
                           "unaudited_count": len(gaps), "coverage_complete": not gaps,
-                          "skipped_symlinks": result.skipped_symlinks}, indent=2))
+                          "skipped_symlinks": result.skipped_symlinks,
+                          "suppressions_trusted": args.trust_suppressions,
+                          "trusted_suppressions": result.trusted_suppressions}, indent=2))
     else:
         for f in findings:
             print(f"[{f.severity.upper()}] {f.rule} {_display(f.path)}:{f.line} - {f.message}")
@@ -436,6 +478,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"COVERAGE: {len(gaps)} entr{'y' if len(gaps) == 1 else 'ies'} NOT audited (audit.* above)")
         if result.skipped_symlinks:
             print(f"NOTE: {len(result.skipped_symlinks)} symlink(s) skipped by policy (not followed)")
+        if result.trusted_suppressions:
+            print(f"NOTE: {len(result.trusted_suppressions)} secret match(es) suppressed by target markers "
+                  "(--trust-suppressions): " + ", ".join(_display(t) for t in result.trusted_suppressions))
 
     if args.fail_on:
         threshold = SEVERITY_RANK[args.fail_on]

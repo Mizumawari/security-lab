@@ -27,6 +27,16 @@ class MutationCatalogue(unittest.TestCase):
                 self.assertEqual(module, test_static_audit.__name__)
                 self.assertTrue(callable(getattr(getattr(test_static_audit, cls), name, None)), test)
 
+    def test_unknown_id_is_an_error_not_an_empty_pass(self):
+        from contextlib import redirect_stderr
+        import io
+        from tools.static_audit_mutations import main
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertEqual(main(["M999"]), 2)
+            self.assertEqual(main([MUTATIONS[0][0], "m01"]), 2)  # one bad id rejects the whole run
+        self.assertIn("M999", err.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
