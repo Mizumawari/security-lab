@@ -51,17 +51,45 @@ python3 -m unittest -v
 
 自分の管理するリポジトリや認可済みスコープ内のソースコードを読み取り専用で静的検査するツールです（外部通信・攻撃実行なし）。
 
+第三者のリポジトリを監査するときは、`--strict` を付けた次の形を推奨します。
+
 ```sh
-python3 -B tools/static_audit.py . --fail-on high
-python3 -B tools/static_audit.py /path/to/target-repo --json
+python3 -B tools/static_audit.py /path/to/target-repo --fail-on high --strict
+python3 -B tools/static_audit.py /path/to/target-repo --json --strict
 ```
 
 検出対象: Python AST 上の危険呼び出し（`eval`/`exec`・`shell=True`・`pickle`・安全でない `yaml.load`・`verify=False`）、GitHub Actions の未 SHA ピン留め・過剰 `permissions`・`pull_request_target`、systemd ユニットの `NoNewPrivileges`/`UMask` 欠如、シークレットパターン（値は出力せず秘匿）。
 
+| 終了コード | 意味 |
+| --- | --- |
+| 0 | `--fail-on` の基準に達する所見なし（`--strict` 時は、未監査もなし） |
+| 1 | `--fail-on` の基準以上の所見あり（`--strict` より優先） |
+| 2 | 引数の誤り、または監査対象ディレクトリを開けない |
+| 3 | `--strict` 指定時に、監査できなかった箇所（下記の `audit.*`）がある |
+
 ### 監査範囲の境界
 
-- **シンボリックリンクは読まない**：ファイル・ディレクトリとも、シンボリックリンクはたどらず読みません（リンク先が監査対象の内側でも同じ）。加えて、実体パス（`realpath`）が監査対象ディレクトリの外にあるファイルは読みません。細工したリポジトリから対象外のファイルを読ませる経路を塞ぐためです。対象ディレクトリ自体をリンクで渡した場合は、最初に一度だけ実体へ解決します。
-- **1ファイルの上限は 2 MiB**（`MAX_FILE_BYTES`）：上限を超えるファイルは読まずに、`audit.file_too_large`（low）を所見として出します。黙ってスキップすると、水増しで秘密を隠したファイルを見落としても気づけないためです。読み込み自体も上限＋1バイトで打ち切るので、検査中にファイルが伸びてもメモリを使い切りません。`--fail-on low` で上限超過も失敗扱いにできます。
+想定する使い方は、監査中に誰も書き換えない静的なチェックアウトの監査です。保証するのは、次の範囲だけです。
+
+- **たどり方**：監査対象を最初に一度だけ実体パスへ解決し、そのディレクトリを開きます。以降は、開いたディレクトリを基準に（`dir_fd`）、名前1つずつを `O_NOFOLLOW` 付きで開いて下ります。`..` は使いません。シンボリックリンクは、ファイル・ディレクトリとも開かず、読みません（リンク先が内側でも同じ）。読み飛ばしたリンクは件数を表示し、`--json` では `skipped_symlinks` に並べます。
+- **保証しないこと**：監査の実行中に、ローカルの攻撃者がディレクトリを移動・差し替える競合（TOCTOU）は完全には防げません。開く前の `lstat` と開いた後の `fstat` の同一性（デバイス番号・inode）を比べるので一部は検知できますが、検知の保証ではありません。同じファイルシステム上の bind mount も見分けられません。
+- **OS の機能が足りないとき**：`dir_fd` や `O_NOFOLLOW` が使えない環境では、弱いたどり方に切り替えず、何も読まずに `audit.boundary_unsupported` を出します。
+- **未監査は所見として出す**：読めなかった・読まなかった箇所は、黙って飛ばさずに `audit.*`（low）を出します。重大度とは独立に扱うため、`--fail-on high` では失敗になりません。`--strict` を付けると、1件でもあれば終了コード 3 で失敗します。
+
+| 所見 | 何が起きたか | 方針 |
+| --- | --- | --- |
+| `audit.file_too_large` | 1ファイルの上限 2 MiB（`MAX_FILE_BYTES`）を超えた | 読まない。読み込みも上限＋1バイトで打ち切る |
+| `audit.special_file` | FIFO・デバイス・ソケット（開いた時点で通常ファイルでなかった場合も含む） | 開かない。開いた後に `fstat` で通常ファイルと確認できなければ読まない |
+| `audit.hardlink` | リンク数が2以上の通常ファイル | 読まない。他の名前が監査対象の外にないことを確かめられないため |
+| `audit.changed_during_scan` | `lstat` と `fstat` で別の実体を指していた | 読まない |
+| `audit.size_mismatch` | `fstat` の大きさと実際に読めた量が違った | 読めた分は検査するが、結果は不完全として報告する |
+| `audit.unreadable` | 開けない・一覧できない（`O_NOFOLLOW` による `ELOOP` を含む） | 読まない |
+| `audit.other_filesystem` / `audit.too_deep` | 別のファイルシステム、または 128 段を超える深さ | 入らない |
+| `audit.not_parsed` | Python として構文解析できない | 秘密パターンの検査はするが、`py.*` の検査はしていない |
+| `audit.boundary_unsupported` | OS が上記のたどり方に対応していない | 何も読まない |
+
+**上限超過は、秘密の有無を判定していません。** `audit.file_too_large` は「そのファイルの中身を見ていない」という意味です。2 MiB を超える水増しで秘密を隠したファイルは、`--fail-on high` だけでは通過します。第三者のリポジトリでは `--strict` を付けてください。なお、UTF-8 として読めないファイルも、秘密パターン（ASCII）の検査は行います。`.git`・`__pycache__`・`.venv`・`venv`・`node_modules`・`.pytest_cache` という名前の項目（ディレクトリ・ファイルとも）は監査範囲外で、中に入らず一覧もしません。範囲外なので `audit.*` にも数えません（`.git` 内の履歴に残った秘密は、`--strict` が通っても検査されていません）。
+
 - **`ci.overbroad_permissions` は `write-all` だけを検出します**：`contents: write` などの個別の書き込み権限は対象外です。個別権限が最小になっているかは [変更前の確認表](docs/review.md) で人が確認してください。
 
 ## 修正がテストで守られているかを確かめる

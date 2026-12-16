@@ -8,16 +8,34 @@ text files for common defensive hygiene gaps:
     overbroad `permissions:`, `pull_request_target` trigger.
   - systemd units: missing `NoNewPrivileges=true` or `UMask=0077`.
   - Secret hygiene: common token/private-key patterns (never echoes secret values).
-  - Coverage: files over MAX_FILE_BYTES are not read and are reported as
-    `audit.file_too_large` (low). Symlinks are never followed.
+
+Threat model and what is (and is not) guaranteed -- see README "監査範囲の境界":
+  The intended use is auditing a static checkout that nobody modifies while the
+  audit runs. Under that assumption every file that is read was reached from the
+  audited base directory through a chain of directory file descriptors, each
+  opened relative to its parent (dir_fd) with O_NOFOLLOW, so symlinks are never
+  followed and `..` is never used. This is NOT a guarantee against a local
+  attacker who renames or swaps directories while the audit is running (TOCTOU);
+  identity checks (lstat vs fstat) only catch some of those races, and bind
+  mounts on the same filesystem are not detected.
+
+  Anything that could not be audited is reported as an `audit.*` gap finding
+  (severity low) instead of being skipped silently. `--strict` exits non-zero
+  when any gap exists, independent of `--fail-on`. Gaps include: files over the
+  size cap (not scanned, so the presence of secrets is UNKNOWN), special files
+  (FIFO/device/socket), hard-linked files (st_nlink > 1; never read), size or
+  identity changes during the scan, unreadable entries, other filesystems,
+  excessive depth, unparsable Python, and missing OS support for the dir_fd
+  traversal (then nothing is read and the whole tree is reported as a gap).
+  Symlinks are skipped by policy (never read) and listed, but are not gaps.
 
 No network access, no active probing, read-only local filesystem analysis.
 """
-
 from dataclasses import asdict, dataclass
 from pathlib import Path
 import argparse
 import ast
+import errno
 import json
 import os
 import re
@@ -65,7 +83,9 @@ def audit_python_source(rel_path: str, source: str) -> list[Finding]:
     findings: list[Finding] = []
     try:
         tree = ast.parse(source, filename=rel_path)
-    except SyntaxError:
+    except (SyntaxError, ValueError):  # ValueError: NUL bytes on Python 3.11
+        findings.append(Finding("audit.not_parsed", "low", rel_path, 1,
+                                "Python source could not be parsed; py.* rules not applied"))
         return findings
 
     for node in ast.walk(tree):
@@ -136,90 +156,237 @@ def audit_secrets_source(rel_path: str, source: str) -> list[Finding]:
     return findings
 
 
-def _read_text_bounded(path: Path, max_file_bytes: int) -> tuple[str | None, bool]:
-    """Read a regular file without following symlinks and without reading past the cap.
+# --- Coverage gaps ("unaudited") -------------------------------------------------
+# Every rule below means "this part of the tree was NOT (fully) audited". They are
+# independent of severity: `--strict` fails on any of them.
+GAP_RULES = frozenset({
+    "audit.file_too_large",        # over the cap: not scanned, secrets unknown
+    "audit.special_file",          # FIFO / char or block device / socket
+    "audit.hardlink",              # regular file with st_nlink > 1: never read
+    "audit.changed_during_scan",   # lstat/fstat identity mismatch
+    "audit.size_mismatch",         # bytes read != fstat size (file changed)
+    "audit.unreadable",            # open/list/read failed (incl. ELOOP)
+    "audit.other_filesystem",      # directory on a different st_dev: not entered
+    "audit.too_deep",              # directory nesting over MAX_DEPTH
+    "audit.not_parsed",            # Python source not parsable: py.* not applied
+    "audit.boundary_unsupported",  # OS lacks dir_fd/O_NOFOLLOW: nothing read
+})
+MAX_DEPTH = 128
+_READ_CHUNK = 64 * 1024
 
-    Returns (text, oversize). text is None when the file is skipped (not a regular
-    file, symlink, unreadable, not UTF-8, or over the cap). oversize is True only
-    when the file was skipped because it exceeds max_file_bytes.
-    """
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    try:
-        fd = os.open(path, flags)
-    except OSError:
-        return None, False  # includes ELOOP when the final component is a symlink
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return None, False
-        if st.st_size > max_file_bytes:
-            return None, True
-        with os.fdopen(fd, "rb") as fh:
-            fd = -1
-            data = fh.read(max_file_bytes + 1)  # bounded even if the file grows after fstat
-    except OSError:
-        return None, False
-    finally:
-        if fd != -1:
+
+def is_gap(f: "Finding") -> bool:
+    return f.rule in GAP_RULES
+
+
+@dataclass
+class AuditResult:
+    findings: list[Finding]
+    skipped_symlinks: list[str]
+
+    @property
+    def gaps(self) -> list[Finding]:
+        return [f for f in self.findings if is_gap(f)]
+
+
+# Thin wrappers around the OS calls so tests can observe or perturb each step.
+def _open_at(name: str, flags: int, dir_fd: int) -> int:
+    return os.open(name, flags, dir_fd=dir_fd)
+
+
+def _lstat_at(name: str, dir_fd: int) -> os.stat_result:
+    return os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+
+
+def _fstat(fd: int) -> os.stat_result:
+    return os.fstat(fd)
+
+
+def _read_chunk(fd: int, n: int) -> bytes:
+    return os.read(fd, n)
+
+
+def _list_dir(dir_fd: int) -> list[str]:
+    with os.scandir(dir_fd) as it:
+        return sorted(entry.name for entry in it)
+
+
+def _boundary_supported() -> bool:
+    return (
+        hasattr(os, "O_NOFOLLOW")
+        and hasattr(os, "O_DIRECTORY")
+        and os.open in os.supports_dir_fd
+        and os.stat in os.supports_dir_fd
+        and os.stat in os.supports_follow_symlinks
+        and os.scandir in os.supports_fd
+    )
+
+
+def _file_flags() -> int:
+    return os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+
+
+def _dir_flags() -> int:
+    return os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+
+
+def _read_bounded(fd: int, limit: int) -> bytes:
+    """Read at most `limit` bytes from fd, whatever the file size claims to be."""
+    chunks: list[bytes] = []
+    remaining = limit
+    while remaining > 0:
+        chunk = _read_chunk(fd, min(remaining, _READ_CHUNK))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _scan_text(rel: str, rel_parts: tuple[str, ...], text: str) -> list[Finding]:
+    findings = audit_secrets_source(rel, text)
+    name = rel_parts[-1]
+    if name.endswith(".py"):
+        findings.extend(audit_python_source(rel, text))
+    elif (len(rel_parts) >= 3 and rel_parts[0] == ".github" and rel_parts[1] == "workflows"
+          and name.endswith((".yml", ".yaml"))):
+        findings.extend(audit_workflow_source(rel, text))
+    elif name.endswith(".service"):
+        findings.extend(audit_systemd_source(rel, text))
+    return findings
+
+
+class _Walker:
+    def __init__(self, max_file_bytes: int):
+        self.cap = max_file_bytes
+        self.findings: list[Finding] = []
+        self.skipped_symlinks: list[str] = []
+
+    def gap(self, rule: str, rel: str, message: str) -> None:
+        self.findings.append(Finding(rule, "low", rel, 1, message))
+
+    def walk(self, dir_fd: int, parts: tuple[str, ...], dev: int) -> None:
+        here = "/".join(parts) or "."
+        try:
+            names = _list_dir(dir_fd)
+        except OSError as e:
+            self.gap("audit.unreadable", here, f"directory could not be listed ({_errname(e)}); not scanned")
+            return
+        for name in names:
+            if name in SKIP_DIRS:
+                continue  # pruned by name: never stat'ed, opened or listed
+            child = parts + (name,)
+            rel = "/".join(child)
+            try:
+                lst = _lstat_at(name, dir_fd)
+            except OSError as e:
+                self.gap("audit.unreadable", rel, f"lstat failed ({_errname(e)}); not scanned")
+                continue
+            mode = lst.st_mode
+            if stat.S_ISLNK(mode):
+                self.skipped_symlinks.append(rel)  # policy: never followed, never read
+            elif stat.S_ISDIR(mode):
+                self._enter_dir(name, dir_fd, child, lst, dev)
+            elif stat.S_ISREG(mode):
+                self._audit_file(name, dir_fd, child, lst)
+            else:
+                self.gap("audit.special_file", rel, "special file (FIFO/device/socket); not opened")
+
+    def _enter_dir(self, name: str, dir_fd: int, parts: tuple[str, ...],
+                   lst: os.stat_result, dev: int) -> None:
+        rel = "/".join(parts)
+        if len(parts) > MAX_DEPTH:
+            self.gap("audit.too_deep", rel, f"nesting deeper than {MAX_DEPTH}; not scanned")
+            return
+        if lst.st_dev != dev:
+            self.gap("audit.other_filesystem", rel, "directory on another filesystem; not entered")
+            return
+        try:
+            fd = _open_at(name, _dir_flags(), dir_fd)
+        except OSError as e:
+            self.gap("audit.unreadable", rel, f"directory open failed ({_errname(e)}); not scanned")
+            return
+        try:
+            st = _fstat(fd)
+            if not stat.S_ISDIR(st.st_mode) or (st.st_dev, st.st_ino) != (lst.st_dev, lst.st_ino):
+                self.gap("audit.changed_during_scan", rel, "directory changed between lstat and open; not scanned")
+                return
+            self.walk(fd, parts, dev)
+        finally:
             os.close(fd)
-    if len(data) > max_file_bytes:
-        return None, True
+
+    def _audit_file(self, name: str, dir_fd: int, parts: tuple[str, ...], lst: os.stat_result) -> None:
+        rel = "/".join(parts)
+        try:
+            fd = _open_at(name, _file_flags(), dir_fd)
+        except OSError as e:
+            self.gap("audit.unreadable", rel, f"open failed ({_errname(e)}); not scanned")
+            return
+        try:
+            st = _fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                self.gap("audit.special_file", rel, "not a regular file when opened; not read")
+                return
+            if (st.st_dev, st.st_ino) != (lst.st_dev, lst.st_ino):
+                self.gap("audit.changed_during_scan", rel, "file changed between lstat and open; not read")
+                return
+            if st.st_nlink > 1:
+                self.gap("audit.hardlink", rel, f"hard-linked file (st_nlink={st.st_nlink}); not read")
+                return
+            if st.st_size > self.cap:
+                self.gap("audit.file_too_large", rel, f"file exceeds {self.cap} bytes; not scanned (secrets unknown)")
+                return
+            data = _read_bounded(fd, self.cap + 1)  # cap+1 detects growth past the cap
+        except OSError as e:
+            self.gap("audit.unreadable", rel, f"read failed ({_errname(e)}); not scanned")
+            return
+        finally:
+            os.close(fd)
+        if len(data) > self.cap:
+            self.gap("audit.file_too_large", rel, f"file grew past {self.cap} bytes while reading; not scanned (secrets unknown)")
+            return
+        if len(data) != st.st_size:
+            self.gap("audit.size_mismatch", rel,
+                     f"read {len(data)} bytes but fstat reported {st.st_size}; result may be incomplete")
+        # Secret patterns are ASCII, so undecodable bytes must not hide them.
+        self.findings.extend(_scan_text(rel, parts, data.decode("utf-8", errors="replace")))
+
+
+def _errname(e: OSError) -> str:
+    return errno.errorcode.get(e.errno or 0, "error")
+
+
+def audit_tree(root: str | Path, max_file_bytes: int = MAX_FILE_BYTES) -> AuditResult:
+    """Audit files under root; see the module docstring for the boundary contract."""
+    walker = _Walker(max_file_bytes)
+    if not _boundary_supported():
+        walker.gap("audit.boundary_unsupported", ".",
+                   "OS lacks dir_fd/O_NOFOLLOW support; nothing was read (no weaker fallback)")
+        return AuditResult(walker.findings, walker.skipped_symlinks)
+    base = os.path.realpath(root)  # the target itself may be a symlink: resolved once, here
+    fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
     try:
-        return data.decode("utf-8"), False
-    except UnicodeDecodeError:
-        return None, False
-
-
-def _iter_candidate_files(base: Path):
-    """Yield regular-file candidates under base. Never descends into directory symlinks."""
-    for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
-        current = Path(dirpath)
-        # Prune skipped dirs and directory symlinks (os.walk lists those in dirnames).
-        dirnames[:] = sorted(
-            d for d in dirnames if d not in SKIP_DIRS and not (current / d).is_symlink()
-        )
-        for name in sorted(filenames):
-            path = current / name
-            if path.is_symlink():
-                continue  # file symlinks are never read, even if they point inside base
-            yield path
+        walker.walk(fd, (), _fstat(fd).st_dev)
+    finally:
+        os.close(fd)
+    return AuditResult(walker.findings, walker.skipped_symlinks)
 
 
 def audit_directory(root: str | Path, max_file_bytes: int = MAX_FILE_BYTES) -> list[Finding]:
-    """Audit files under root.
+    """Findings (including `audit.*` coverage gaps) for root. See audit_tree."""
+    return audit_tree(root, max_file_bytes).findings
 
-    Boundary rules (see README "監査範囲の境界"):
-      - Symlinks (file or directory) are never followed or read.
-      - A file whose realpath is outside the audited base is never read.
-      - Files larger than max_file_bytes are not read; instead an
-        `audit.file_too_large` (low) finding is reported so the coverage gap is
-        visible rather than silent.
-    """
-    base = Path(os.path.realpath(root))
-    findings: list[Finding] = []
-    for path in _iter_candidate_files(base):
-        rel_parts = path.relative_to(base).parts
-        resolved = Path(os.path.realpath(path))
-        try:
-            resolved.relative_to(base)
-        except ValueError:
-            continue
-        rel = path.relative_to(base).as_posix()
-        text, oversize = _read_text_bounded(path, max_file_bytes)
-        if oversize:
-            findings.append(Finding("audit.file_too_large", "low", rel, 1,
-                                    f"file exceeds {max_file_bytes} bytes; not scanned"))
-            continue
-        if text is None:
-            continue
-        findings.extend(audit_secrets_source(rel, text))
-        if path.suffix == ".py":
-            findings.extend(audit_python_source(rel, text))
-        elif len(rel_parts) >= 3 and rel_parts[0] == ".github" and rel_parts[1] == "workflows" and path.suffix in (".yml", ".yaml"):
-            findings.extend(audit_workflow_source(rel, text))
-        elif path.suffix == ".service":
-            findings.extend(audit_systemd_source(rel, text))
-    return findings
+
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _display(s: str) -> str:
+    """Make a path safe for one-line terminal output (no control chars, no surrogates)."""
+    s = s.encode("utf-8", "backslashreplace").decode("utf-8")
+    return _CTRL_RE.sub(lambda m: f"\\x{ord(m.group()):02x}", s)
+
+
+EXIT_OK, EXIT_FINDINGS, EXIT_USAGE, EXIT_UNAUDITED = 0, 1, 2, 3
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -228,23 +395,38 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
     parser.add_argument("--fail-on", choices=("low", "medium", "high"), default=None,
                         help="Exit 1 if any finding meets or exceeds this severity")
+    parser.add_argument("--strict", action="store_true",
+                        help="Exit 3 if anything could not be audited (audit.* gaps), regardless of severity")
     args = parser.parse_args(argv)
 
-    findings = audit_directory(args.target)
+    try:
+        result = audit_tree(args.target)
+    except OSError as e:
+        print(f"error: cannot open target directory ({_errname(e)})", file=sys.stderr)
+        return EXIT_USAGE
+    findings, gaps = result.findings, result.gaps
     if args.as_json:
         print(json.dumps({"target": str(Path(args.target)), "count": len(findings),
-                          "findings": [asdict(f) for f in findings]}, indent=2))
+                          "findings": [asdict(f) for f in findings],
+                          "unaudited_count": len(gaps), "coverage_complete": not gaps,
+                          "skipped_symlinks": result.skipped_symlinks}, indent=2))
     else:
         for f in findings:
-            print(f"[{f.severity.upper()}] {f.rule} {f.path}:{f.line} - {f.message}")
+            print(f"[{f.severity.upper()}] {f.rule} {_display(f.path)}:{f.line} - {f.message}")
         if not findings:
             print("OK: 0 findings")
+        if gaps:
+            print(f"COVERAGE: {len(gaps)} entr{'y' if len(gaps) == 1 else 'ies'} NOT audited (audit.* above)")
+        if result.skipped_symlinks:
+            print(f"NOTE: {len(result.skipped_symlinks)} symlink(s) skipped by policy (not followed)")
 
     if args.fail_on:
         threshold = SEVERITY_RANK[args.fail_on]
         if any(SEVERITY_RANK[f.severity] >= threshold for f in findings):
-            return 1
-    return 0
+            return EXIT_FINDINGS
+    if args.strict and gaps:
+        return EXIT_UNAUDITED
+    return EXIT_OK
 
 
 if __name__ == "__main__":
