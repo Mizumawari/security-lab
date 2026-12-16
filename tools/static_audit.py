@@ -11,23 +11,39 @@ text files for common defensive hygiene gaps:
 
 Threat model and what is (and is not) guaranteed -- see README "監査範囲の境界":
   The intended use is auditing a static checkout that nobody modifies while the
-  audit runs. Under that assumption every file that is read was reached from the
-  audited base directory through a chain of directory file descriptors, each
-  opened relative to its parent (dir_fd) with O_NOFOLLOW, so symlinks are never
-  followed and `..` is never used. This is NOT a guarantee against a local
-  attacker who renames or swaps directories while the audit is running (TOCTOU);
-  identity checks (lstat vs fstat) only catch some of those races, and bind
-  mounts on the same filesystem are not detected.
+  audit runs.
+
+  Root exception: the target path given by the caller is resolved ONCE with
+  os.path.realpath() and then opened. Symlinks in that path -- including the
+  final component -- ARE followed; the no-follow rules below apply only to
+  entries beneath the resolved root.
+
+  Beneath the root, under the static-checkout assumption, every file that is
+  read was reached through a chain of directory file descriptors, each opened
+  relative to its parent (dir_fd) one name at a time with O_NOFOLLOW, so
+  symlinks are never followed and `..` is never used. Every directory and
+  regular file whose lstat st_dev differs from the root's st_dev is reported as
+  audit.other_filesystem and not entered/read (special files and symlinks are
+  never opened, so the check does not apply to them). Bind mounts within the
+  same filesystem share st_dev and are NOT detected.
+
+  This is NOT a guarantee against a local attacker who renames or swaps
+  entries while the audit is running (TOCTOU). Each opened entry's fstat is
+  compared with the lstat taken before opening (st_dev, st_ino); a mismatch is
+  reported as a gap and the entry is not read or traversed, but this only
+  catches some races and is detection, not prevention.
 
   Anything that could not be audited is reported as an `audit.*` gap finding
   (severity low) instead of being skipped silently. `--strict` exits non-zero
   when any gap exists, independent of `--fail-on`. Gaps include: files over the
   size cap (not scanned, so the presence of secrets is UNKNOWN), special files
   (FIFO/device/socket), hard-linked files (st_nlink > 1; never read), size or
-  identity changes during the scan, unreadable entries, other filesystems,
-  excessive depth, unparsable Python, and missing OS support for the dir_fd
-  traversal (then nothing is read and the whole tree is reported as a gap).
-  Symlinks are skipped by policy (never read) and listed, but are not gaps.
+  identity changes during the scan, unreadable entries (including failed
+  open/fstat/list/read), other filesystems, excessive depth, unparsable Python,
+  and missing OS support for the dir_fd traversal (then nothing is read and the
+  whole tree is reported as a gap). Symlinks are skipped by policy (never read)
+  and listed, but are not gaps. Failure to open or fstat the root itself is an
+  error (CLI exit 2), not a gap.
 
 No network access, no active probing, read-only local filesystem analysis.
 """
@@ -165,8 +181,8 @@ GAP_RULES = frozenset({
     "audit.hardlink",              # regular file with st_nlink > 1: never read
     "audit.changed_during_scan",   # lstat/fstat identity mismatch
     "audit.size_mismatch",         # bytes read != fstat size (file changed)
-    "audit.unreadable",            # open/list/read failed (incl. ELOOP)
-    "audit.other_filesystem",      # directory on a different st_dev: not entered
+    "audit.unreadable",            # open/fstat/list/read failed (incl. ELOOP)
+    "audit.other_filesystem",      # dir or regular file on a different st_dev: not entered/read
     "audit.too_deep",              # directory nesting over MAX_DEPTH
     "audit.not_parsed",            # Python source not parsable: py.* not applied
     "audit.boundary_unsupported",  # OS lacks dir_fd/O_NOFOLLOW: nothing read
@@ -202,10 +218,6 @@ def _fstat(fd: int) -> os.stat_result:
     return os.fstat(fd)
 
 
-def _read_chunk(fd: int, n: int) -> bytes:
-    return os.read(fd, n)
-
-
 def _list_dir(dir_fd: int) -> list[str]:
     with os.scandir(dir_fd) as it:
         return sorted(entry.name for entry in it)
@@ -235,7 +247,7 @@ def _read_bounded(fd: int, limit: int) -> bytes:
     chunks: list[bytes] = []
     remaining = limit
     while remaining > 0:
-        chunk = _read_chunk(fd, min(remaining, _READ_CHUNK))
+        chunk = os.read(fd, min(remaining, _READ_CHUNK))
         if not chunk:
             break
         chunks.append(chunk)
@@ -285,6 +297,9 @@ class _Walker:
             mode = lst.st_mode
             if stat.S_ISLNK(mode):
                 self.skipped_symlinks.append(rel)  # policy: never followed, never read
+            elif (stat.S_ISDIR(mode) or stat.S_ISREG(mode)) and lst.st_dev != dev:
+                self.gap("audit.other_filesystem", rel,
+                         f"{'directory' if stat.S_ISDIR(mode) else 'file'} on another filesystem; not entered or read")
             elif stat.S_ISDIR(mode):
                 self._enter_dir(name, dir_fd, child, lst, dev)
             elif stat.S_ISREG(mode):
@@ -298,16 +313,17 @@ class _Walker:
         if len(parts) > MAX_DEPTH:
             self.gap("audit.too_deep", rel, f"nesting deeper than {MAX_DEPTH}; not scanned")
             return
-        if lst.st_dev != dev:
-            self.gap("audit.other_filesystem", rel, "directory on another filesystem; not entered")
-            return
         try:
             fd = _open_at(name, _dir_flags(), dir_fd)
         except OSError as e:
             self.gap("audit.unreadable", rel, f"directory open failed ({_errname(e)}); not scanned")
             return
         try:
-            st = _fstat(fd)
+            try:
+                st = _fstat(fd)
+            except OSError as e:
+                self.gap("audit.unreadable", rel, f"directory fstat failed ({_errname(e)}); not scanned")
+                return
             if not stat.S_ISDIR(st.st_mode) or (st.st_dev, st.st_ino) != (lst.st_dev, lst.st_ino):
                 self.gap("audit.changed_during_scan", rel, "directory changed between lstat and open; not scanned")
                 return
@@ -363,7 +379,8 @@ def audit_tree(root: str | Path, max_file_bytes: int = MAX_FILE_BYTES) -> AuditR
         walker.gap("audit.boundary_unsupported", ".",
                    "OS lacks dir_fd/O_NOFOLLOW support; nothing was read (no weaker fallback)")
         return AuditResult(walker.findings, walker.skipped_symlinks)
-    base = os.path.realpath(root)  # the target itself may be a symlink: resolved once, here
+    # Root exception (documented above): symlinks in the target path are followed here, once.
+    base = os.path.realpath(root)
     fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
     try:
         walker.walk(fd, (), _fstat(fd).st_dev)
