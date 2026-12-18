@@ -707,6 +707,256 @@ class TestTargetSuppression(unittest.TestCase):
         self.assertEqual([(f.rule, f.line) for f in result.findings], [("secret.github_token", 2)])
 
 
+def _py_rules(code):
+    # ast.walk is breadth-first, so order findings by line for comparison.
+    return sorted((f.rule, f.line) for f in audit_python_source("demo.py", code))
+
+
+class TestExpandedPythonRules(unittest.TestCase):
+    """Rules added 2026-12-18. Each has positive and negative synthetic cases (README rule table)."""
+
+    def test_shell_exec_nonliteral(self):
+        code = (
+            "import os, subprocess, asyncio\n"
+            "os.system('ls -l')\n"                         # literal: not injectable, not reported
+            "subprocess.getoutput('date')\n"
+            "os.system('ls ' + user)\n"                     # 4
+            "os.popen(f'grep {pat} f')\n"                   # 5
+            "subprocess.getstatusoutput(cmd)\n"             # 6
+            "asyncio.create_subprocess_shell(command=cmd)\n"  # 7
+            "subprocess.run(['ls', user])\n"               # argv list, no shell: not this rule
+        )
+        self.assertEqual(_py_rules(code), [("py.shell_exec_nonliteral", n) for n in (4, 5, 6, 7)])
+
+    def test_tls_unverified_context(self):
+        code = (
+            "import ssl, urllib3\n"
+            "ctx = ssl.create_default_context()\n"         # verified default: nothing
+            "ctx.check_hostname = True\n"
+            "ctx.verify_mode = ssl.CERT_REQUIRED\n"
+            "ctx2 = ssl._create_unverified_context()\n"     # 5
+            "ctx.check_hostname = False\n"                  # 6
+            "ctx.verify_mode = ssl.CERT_NONE\n"             # 7
+            "urllib3.PoolManager(cert_reqs='CERT_NONE')\n"  # 8
+            "urllib3.PoolManager(cert_reqs='CERT_REQUIRED')\n"
+            "check_hostname = False\n"                      # plain variable, not an attribute
+        )
+        self.assertEqual(_py_rules(code), [("py.tls_unverified_context", n) for n in (5, 6, 7, 8)])
+
+    def test_insecure_mktemp(self):
+        code = "import tempfile\ntempfile.mkstemp()\ntempfile.mkdtemp()\ntempfile.mktemp()\n"
+        self.assertEqual(_py_rules(code), [("py.insecure_mktemp", 4)])
+
+    def test_requests_no_timeout(self):
+        code = (
+            "import requests\n"
+            "requests.get(u, timeout=5)\n"
+            "requests.request('GET', u, timeout=(3, 10))\n"
+            "requests.post(u, **opts)\n"     # timeout may be inside **opts: not judged
+            "session.get(u)\n"               # Session objects are out of scope (documented)
+            "requests.get(u)\n"              # 6
+            "requests.put(u, data=b'')\n"    # 7
+        )
+        self.assertEqual(_py_rules(code), [("py.requests_no_timeout", 6), ("py.requests_no_timeout", 7)])
+
+    def test_world_writable_chmod(self):
+        code = (
+            "import os\nfrom pathlib import Path\n"
+            "os.chmod(p, 0o600)\n"
+            "os.chmod(p, 0o755)\n"
+            "os.chmod(3, mode)\n"              # non-constant mode: not judged
+            "os.fchmod(2, 0o640)\n"            # fd 2 must not be read as a mode
+            "sftp.chmod('/x', 0o644)\n"
+            "os.chmod(p, 0o777)\n"             # 8
+            "Path('x').chmod(0o666)\n"         # 9
+            "os.chmod(p, mode=0o646)\n"        # 10
+            "sftp.chmod('/x', 0o777)\n"        # 11
+        )
+        self.assertEqual(_py_rules(code), [("py.world_writable_chmod", n) for n in (8, 9, 10, 11)])
+
+    def test_tarfile_extract_without_filter(self):
+        code = (
+            "import tarfile, zipfile\n"
+            "with tarfile.open(p) as tf:\n"
+            "    tf.extractall(d, filter='data')\n"
+            "    tf.extractall(d)\n"                          # 4
+            "t = tarfile.open(p)\n"
+            "t.extract(m, d)\n"                               # 6
+            "tarfile.open(p).extractall(d)\n"                 # 7
+            "with zipfile.ZipFile(p) as zf:\n"
+            "    zf.extractall(d)\n"                          # zip: sanitizes names, not reported
+            "def f(arc):\n"
+            "    arc.extractall(d)\n"                         # unknown type: not reported
+        )
+        self.assertEqual(_py_rules(code), [("py.tarfile_extract_no_filter", n) for n in (4, 6, 7)])
+
+    def test_tarfile_name_reused_for_other_object_is_not_reported(self):
+        code = (
+            "import tarfile, zipfile\n"
+            "a = tarfile.open(p)\n"
+            "a = zipfile.ZipFile(q)\n"
+            "a.extractall(d)\n"
+        )
+        self.assertEqual(_py_rules(code), [])
+
+    def test_new_rules_skip_comments_and_strings(self):
+        code = "# os.system(x); tempfile.mktemp()\ns = 'requests.get(u)'\n"
+        self.assertEqual(_py_rules(code), [])
+
+
+# Synthetic tokens, assembled at runtime so this file never matches the patterns itself.
+FAKE_NEW_SECRETS = {
+    "secret.github_fine_grained_pat": "github" + "_pat_" + "A1" * 41,
+    "secret.slack_token": "xox" + "b-" + "0000000000-SYNTHETICONLY",
+    "secret.stripe_live_key": "sk" + "_live_" + "Z9" * 12,
+    "secret.encrypted_or_pgp_private_key": "-----BEGIN " + "ENCRYPTED PRIVATE KEY-----",
+}
+
+
+class TestExpandedSecretPatterns(unittest.TestCase):
+    def test_each_new_pattern_detects_and_redacts(self):
+        for rule, value in FAKE_NEW_SECRETS.items():
+            with self.subTest(rule=rule):
+                findings = audit_secrets_source("cfg.txt", f"v = {value}\n")
+                self.assertEqual([(f.rule, f.severity) for f in findings], [(rule, "high")])
+                self.assertNotIn(value, repr(findings))
+
+    def test_pgp_block_and_near_misses(self):
+        pgp = "-----BEGIN " + "PGP PRIVATE KEY BLOCK-----"
+        self.assertEqual([f.rule for f in audit_secrets_source("k.asc", pgp)], ["secret.encrypted_or_pgp_private_key"])
+        near = (
+            "-----BEGIN " + "PGP PUBLIC KEY BLOCK-----\n"   # public key
+            "sk" + "_test_" + "Z9" * 12 + "\n"               # Stripe test key
+            "github" + "_pat_short\n"                       # too short
+            "xox" + "b-short\n"
+            "the github" + "_pat_ prefix and xox" + "b- prefix are documented\n"
+        )
+        self.assertEqual(audit_secrets_source("notes.txt", near), [])
+
+    def test_new_patterns_follow_target_suppression_policy(self):
+        line = f"t = '{FAKE_NEW_SECRETS['secret.slack_token']}'  # {MARKER}\n"
+        self.assertEqual([(f.rule, f.severity) for f in audit_secrets_source("a.py", line)],
+                         [("audit.suppressed_secret", "high")])
+        self.assertEqual(audit_secrets_source("a.py", line, trust_suppressions=True), [])
+
+
+WF = ".github/workflows/w.yml"
+WF_HEAD = "on: [issues]\npermissions:\n  contents: read\njobs:\n  a:\n    runs-on: ubuntu-24.04\n    steps:\n"
+
+
+def _wf_rules(body):
+    return [(f.rule, f.line) for f in audit_workflow_source(WF, WF_HEAD + body)]
+
+
+class TestExpandedWorkflowRules(unittest.TestCase):
+    def test_script_injection_in_run(self):
+        body = (
+            "      - run: echo \"${{ github.event.issue.title }}\"\n"           # 8
+            "      - run: |\n"
+            "          echo start\n"
+            "          # ${{ github.event.comment.body }} is still expanded\n"  # 11
+            "          git checkout ${{ github.head_ref }}\n"                 # 12
+            "      - name: commits\n"
+            "        run: >\n"
+            "          echo ${{ github.event.head_commit.author.email }}\n"   # 15
+            "          echo ${{ github.event.pull_request.head.ref }}\n"      # 16
+        )
+        self.assertEqual(_wf_rules(body), [("ci.script_injection", n) for n in (8, 11, 12, 15, 16)])
+
+    def test_env_if_with_and_trusted_contexts_are_not_reported(self):
+        body = (
+            "      - env:\n"
+            "          TITLE: ${{ github.event.issue.title }}\n"
+            "        if: contains(github.event.issue.body, 'x')\n"
+            "        run: |\n"
+            "          echo \"$TITLE\"\n"
+            "          echo ${{ github.sha }} ${{ github.event.pull_request.number }}\n"
+            "          echo ${{ github.event.issue.labels }} ${{ matrix.title }}\n"
+            "      - uses: actions/github-script@" + "a" * 40 + "\n"
+            "        with:\n"
+            "          title: ${{ github.event.issue.title }}\n"
+            "      - name: ${{ github.event.issue.title }}\n"
+            "        run: echo done\n"
+        )
+        self.assertEqual(_wf_rules(body), [])
+
+    def test_run_block_ends_at_dedent(self):
+        body = (
+            "      - run: |\n"
+            "          echo ok\n"
+            "        env:\n"
+            "          T: ${{ github.event.issue.title }}\n"
+        )
+        self.assertEqual(_wf_rules(body), [])
+
+    def test_secrets_inherit(self):
+        wf = ("on: [push]\npermissions: {}\njobs:\n  call:\n    uses: ./.github/workflows/r.yml\n"
+              "    secrets: inherit\n"
+              "  call2:\n    uses: ./.github/workflows/r.yml\n    secrets:\n      token: ${{ secrets.T }}\n"
+              "  # secrets: inherit\n")
+        self.assertEqual([(f.rule, f.line) for f in audit_workflow_source(WF, wf)], [("ci.secrets_inherit", 6)])
+
+
+class TestPipeToShell(unittest.TestCase):
+    def test_detects_pipe_and_substitution_forms(self):
+        src = (
+            "#!/bin/sh\n"
+            "curl -fsSL https://example.invalid/i.sh | sh\n"              # 2
+            "wget -qO- https://example.invalid/i.sh | sudo -E bash -s\n"  # 3
+            "bash <(curl -s https://example.invalid/i.sh)\n"              # 4
+            "sh -c \"$(curl -fsSL https://example.invalid/i.sh)\"\n"       # 5
+        )
+        self.assertEqual([(f.rule, f.line) for f in sa.audit_pipe_to_shell("i.sh", src)],
+                         [("shell.pipe_to_shell", n) for n in (2, 3, 4, 5)])
+
+    def test_verified_or_non_shell_pipes_are_not_reported(self):
+        src = (
+            "# curl https://example.invalid/i.sh | sh   (comment)\n"
+            "curl -fsSLo i.sh https://example.invalid/i.sh && sha256sum -c i.sh.sha256 && sh i.sh\n"
+            "curl -s https://example.invalid/x | shasum -a 256\n"
+            "curl -s https://example.invalid/x | jq .name | shellcheck -\n"
+            "echo hi | sh\n"
+        )
+        self.assertEqual(sa.audit_pipe_to_shell("i.sh", src), [])
+
+    def test_applies_to_scripts_dockerfiles_workflows_but_not_docs(self):
+        line = "RUN curl -fsSL https://example.invalid/i.sh | bash\n"
+        with tempfile.TemporaryDirectory() as repo:
+            for rel in ("install.sh", "Dockerfile", "Dockerfile.dev", "x.dockerfile", "README.md", "notes.txt"):
+                Path(repo, rel).write_text(line, encoding="utf-8")
+            wf = Path(repo, ".github", "workflows")
+            wf.mkdir(parents=True)
+            (wf / "c.yml").write_text("permissions: {}\njobs:\n  a:\n    steps:\n      - " + line.replace("RUN", "run:"),
+                                      encoding="utf-8")
+            got = sorted((f.rule, f.path) for f in audit_directory(repo))
+        self.assertEqual(got, sorted([
+            ("shell.pipe_to_shell", "install.sh"), ("shell.pipe_to_shell", "Dockerfile"),
+            ("shell.pipe_to_shell", "Dockerfile.dev"), ("shell.pipe_to_shell", "x.dockerfile"),
+            ("shell.pipe_to_shell", ".github/workflows/c.yml")]))
+
+
+class TestRuleCatalogue(unittest.TestCase):
+    def test_every_detection_rule_is_listed_in_readme(self):
+        import re
+        source = Path(sa.__file__).read_text(encoding="utf-8")
+        rules = set(re.findall(r'"((?:py|ci|systemd|secret|shell)\.[a-z_]+)"', source))
+        self.assertGreaterEqual(len(rules), 25)
+        readme = (Path(sa.__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+        for rule in sorted(rules):
+            with self.subTest(rule=rule):
+                self.assertIn(f"| `{rule}` |", readme)
+
+    def test_readme_lists_no_unknown_detection_rule(self):
+        import re
+        source = Path(sa.__file__).read_text(encoding="utf-8")
+        readme = (Path(sa.__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+        listed = set(re.findall(r"^\| `((?:py|ci|systemd|secret|shell)\.[a-z_]+)` \|", readme, re.MULTILINE))
+        self.assertTrue(listed)
+        for rule in sorted(listed):
+            with self.subTest(rule=rule):
+                self.assertIn(f'"{rule}"', source)
+
+
 class TestGapRuleCatalogue(unittest.TestCase):
     def test_every_audit_rule_in_the_source_is_a_gap_rule(self):
         import re
