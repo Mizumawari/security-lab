@@ -58,7 +58,39 @@ python3 -B tools/static_audit.py /path/to/target-repo --fail-on high --strict
 python3 -B tools/static_audit.py /path/to/target-repo --json --strict
 ```
 
-検出対象: Python AST 上の危険呼び出し（`eval`/`exec`・`shell=True`・`pickle`・安全でない `yaml.load`・`verify=False`）、GitHub Actions の未 SHA ピン留め・過剰 `permissions`・`pull_request_target`、systemd ユニットの `NoNewPrivileges`/`UMask` 欠如、シークレットパターン（値は出力せず秘匿）。
+検出対象（検出ルールの一覧。未監査を表す `audit.*` は下の「監査範囲の境界」の表）:
+
+| ルール | 重大度 | 対象ファイル | 検出する内容 | 検出しないもの・注意 |
+| --- | --- | --- | --- | --- |
+| `py.dynamic_exec` | high | `*.py` | `eval()`・`exec()` の呼び出し | |
+| `py.unsafe_pickle` | high | `*.py` | `pickle.load()`・`pickle.loads()` | |
+| `py.unsafe_yaml_load` | high | `*.py` | `Loader` に SafeLoader 系を指定しない `yaml.load()` | `yaml.unsafe_load` などの別名は対象外 |
+| `py.subprocess_shell_true` | high | `*.py` | `subprocess.*(..., shell=True)` | |
+| `py.tls_verify_false` | high | `*.py` | 呼び出しの `verify=False` | |
+| `py.shell_exec_nonliteral` | high | `*.py` | 常にシェルを通す `os.system`・`os.popen`・`subprocess.getoutput`・`subprocess.getstatusoutput`・`asyncio.create_subprocess_shell` に、文字列リテラル以外のコマンドを渡す | リテラルだけのコマンドは注入できないので報告しない |
+| `py.tls_unverified_context` | high | `*.py` | `ssl._create_unverified_context()`・`ssl._create_stdlib_context()`、属性への `check_hostname = False`・`verify_mode = CERT_NONE`、`cert_reqs=CERT_NONE` | 変数を経由した値は追わない |
+| `py.insecure_mktemp` | medium | `*.py` | `tempfile.mktemp()`（名前の決定と作成の間に競合がある） | |
+| `py.world_writable_chmod` | medium | `*.py` | `os.chmod`・`os.fchmod`・`os.lchmod`・`*.chmod()` の定数モードに「その他への書き込み」（`0o002`）が立っている | 定数でないモードは判定しない |
+| `py.tarfile_extract_no_filter` | medium | `*.py` | `tarfile.open()` で得た名前、または `tarfile.open(...)` に直接続く `extractall()`・`extract()` で `filter=` がない（パストラバーサル） | 同じモジュールで別の値も代入される名前・関数の引数は型が分からないので報告しない。`zipfile` は対象外 |
+| `py.requests_no_timeout` | low | `*.py` | `requests.get` などモジュール関数の呼び出しに `timeout=` がない（既定は無期限） | `**kwargs` を渡す呼び出しと `Session` のメソッドは判定しない |
+| `ci.unpinned_action` | medium | `.github/workflows/*.yml` | `uses:` が 40 桁のコミット SHA で固定されていない | ローカル（`./`）と `docker://` は対象外 |
+| `ci.missing_permissions` | medium | 同上 | トップレベルの `permissions:` がない | |
+| `ci.overbroad_permissions` | high | 同上 | トップレベルの `permissions: write-all` | 下の注記を参照 |
+| `ci.pull_request_target` | high | 同上 | `pull_request_target` トリガー | |
+| `ci.script_injection` | high | 同上 | 攻撃者が書ける値（`github.head_ref`、イベントの `title`・`body`・`message`・`head_branch`・作者名/メール、`pull_request.head.ref` など）を `run:` のスクリプトに `${{ }}` で直接埋め込む。スクリプト内のシェルのコメント行も展開されるので検出する | `env:` で渡して `"$VAR"` で読む書き方、`if:`・`with:`・`name:` 内は報告しない。`actions/github-script` の `script:` は対象外 |
+| `ci.secrets_inherit` | low | 同上 | 再利用ワークフローの呼び出しで `secrets: inherit`（全シークレットを渡す） | |
+| `systemd.missing_no_new_privileges` | medium | `*.service` | `NoNewPrivileges=true` がない | |
+| `systemd.weak_or_missing_umask` | low | `*.service` | 制限的な `UMask`（例 `0077`）がない | |
+| `shell.pipe_to_shell` | medium | `*.sh`・`*.bash`・`Dockerfile`・`Dockerfile.*`・`*.dockerfile`・ワークフロー | `curl`/`wget` の出力をそのままシェルへ渡す（`\| sh`、`bash <(curl …)`、`sh -c "$(curl …)"`） | Markdown などの文書は対象外。いったん保存して検証してから実行する形、コメント行は報告しない |
+| `secret.github_token` | high | すべてのテキスト | `ghp_` などで始まる GitHub トークン | 値は出力しない（以下同じ） |
+| `secret.github_fine_grained_pat` | high | 同上 | `github_pat_` で始まる fine-grained トークン | |
+| `secret.aws_access_key` | high | 同上 | `AKIA` で始まる AWS アクセスキー ID | |
+| `secret.slack_token` | high | 同上 | `xoxb-` などで始まる Slack トークン | |
+| `secret.stripe_live_key` | high | 同上 | `sk_live_`・`rk_live_` で始まる Stripe 本番キー | テスト用（`_test_`）は対象外 |
+| `secret.private_key_header` | high | 同上 | RSA・EC・OPENSSH・DSA・PKCS#8 の秘密鍵ヘッダ | |
+| `secret.encrypted_or_pgp_private_key` | high | 同上 | 暗号化 PKCS#8 と PGP の秘密鍵ヘッダ | 公開鍵ブロックは対象外 |
+
+ルールはどれも「この書き方が見つかった」ことを示すだけで、悪用できるかは判定しません。Python のルールは `import os as o` のような別名や `from os import system` 経由の呼び出しを追いません（既存ルールと同じ限界）。秘密パターンは、ベンダーが公開している固定の接頭辞だけを使い、エントロピーによる推測はしません。
 
 判定は次の順に行い、最初に当てはまったものが終了コードになります。
 

@@ -3,11 +3,17 @@
 Scans Python source (via AST), GitHub Actions workflows, systemd unit files, and
 text files for common defensive hygiene gaps:
   - Python AST: eval/exec, subprocess(..., shell=True), pickle.loads/load,
-    yaml.load without SafeLoader, verify=False in HTTP calls.
+    yaml.load without SafeLoader, verify=False in HTTP calls; always-shell
+    functions with a non-literal command, unverified ssl contexts,
+    tempfile.mktemp, world-writable chmod constants, tarfile extract without
+    filter=, requests.* without timeout=.
   - GitHub Actions: unpinned `uses:` actions (missing 40-char SHA), missing or
-    overbroad `permissions:`, `pull_request_target` trigger.
+    overbroad `permissions:`, `pull_request_target` trigger, untrusted event
+    fields interpolated into `run:` scripts, `secrets: inherit`.
   - systemd units: missing `NoNewPrivileges=true` or `UMask=0077`.
+  - Shell scripts / Dockerfiles / workflows: curl|wget output piped into a shell.
   - Secret hygiene: common token/private-key patterns (never echoes secret values).
+  The full rule list with scope limits is the README rule table (kept in sync by tests).
 
 Threat model and what is (and is not) guaranteed -- see README "監査範囲の境界":
   The intended use is auditing a static checkout that nobody modifies while the
@@ -70,6 +76,12 @@ SECRET_PATTERNS = (
     ("secret.github_token", "high", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b")),
     ("secret.aws_access_key", "high", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     ("secret.private_key_header", "high", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----")),
+    # Added 2026-12-18: fixed, vendor-documented prefixes only (no entropy heuristics).
+    ("secret.encrypted_or_pgp_private_key", "high",
+     re.compile(r"-----BEGIN (?:ENCRYPTED PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----")),
+    ("secret.github_fine_grained_pat", "high", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{60,}\b")),
+    ("secret.slack_token", "high", re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}\b")),
+    ("secret.stripe_live_key", "high", re.compile(r"\b(?:sk|rk)_live_[A-Za-z0-9]{24,}\b")),
 )
 SEVERITY_RANK = {"low": 1, "medium": 2, "high": 3}
 
@@ -99,6 +111,138 @@ def _kw_is_const(call: ast.Call, name: str, expected: object) -> bool:
     return False
 
 
+# Functions that always run their argument through a shell (no shell= switch).
+SHELL_FUNCS = frozenset({"os.system", "os.popen", "subprocess.getoutput", "subprocess.getstatusoutput",
+                         "asyncio.create_subprocess_shell"})
+REQUESTS_FUNCS = frozenset(f"requests.{m}" for m in ("get", "post", "put", "patch", "delete", "head",
+                                                     "options", "request"))
+TARFILE_OPENERS = frozenset({"tarfile.open", "tarfile.TarFile", "tarfile.TarFile.open"})
+UNVERIFIED_TLS_FUNCS = frozenset({"ssl._create_unverified_context", "ssl._create_stdlib_context"})
+
+
+def _has_kw(call: ast.Call, name: str) -> bool:
+    return any(kw.arg == name for kw in call.keywords)
+
+
+def _has_star_kwargs(call: ast.Call) -> bool:
+    return any(kw.arg is None for kw in call.keywords)
+
+
+def _arg(call: ast.Call, pos: int, *names: str) -> ast.AST | None:
+    if len(call.args) > pos and not any(isinstance(a, ast.Starred) for a in call.args[:pos + 1]):
+        return call.args[pos]
+    for kw in call.keywords:
+        if kw.arg in names:
+            return kw.value
+    return None
+
+
+def _is_cert_none(node: ast.AST) -> bool:
+    if isinstance(node, ast.Constant):
+        return isinstance(node.value, str) and node.value.upper() in ("CERT_NONE", "NONE")
+    return _call_name(node).split(".")[-1] == "CERT_NONE"
+
+
+def _tarfile_names(tree: ast.AST) -> set[str]:
+    """Names that are ONLY ever bound to tarfile.open(...) in this module.
+
+    A name with any other binding anywhere (assignment, with/for target, function
+    argument, import, ...) is dropped, so a reused name cannot turn a zipfile
+    object into a finding (no flow analysis: conservative, may miss cases).
+    """
+    tar: set[str] = set()
+    other: set[str] = set()
+
+    def bind(target: ast.AST, is_tar: bool) -> None:
+        for n in ast.walk(target):
+            if isinstance(n, ast.Name):
+                (tar if is_tar and n is target else other).add(n.id)
+
+    def opens_tar(value: ast.AST | None) -> bool:
+        return isinstance(value, ast.Call) and _call_name(value.func) in TARFILE_OPENERS
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for t in node.targets:
+                bind(t, opens_tar(node.value))
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+            bind(node.target, isinstance(node, ast.AnnAssign) and opens_tar(node.value))
+        elif isinstance(node, ast.NamedExpr):
+            bind(node.target, opens_tar(node.value))
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if item.optional_vars is not None:
+                    bind(item.optional_vars, opens_tar(item.context_expr))
+        elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+            bind(node.target, False)
+        elif isinstance(node, ast.arg):
+            other.add(node.arg)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            other.update((a.asname or a.name).split(".")[0] for a in node.names)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            other.add(node.name)
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            other.update(node.names)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            other.add(node.name)
+    return tar - other
+
+
+def _audit_python_extra(rel_path: str, node: ast.AST, tar_names: set[str]) -> list[Finding]:
+    """Rules added 2026-12-18. Independent of the original elif chain (a call may hit both)."""
+    out: list[Finding] = []
+    line = getattr(node, "lineno", 1)
+    if isinstance(node, ast.Assign):
+        for t in node.targets:
+            if not isinstance(t, ast.Attribute):
+                continue
+            if t.attr == "check_hostname" and isinstance(node.value, ast.Constant) and node.value.value is False:
+                out.append(Finding("py.tls_unverified_context", "high", rel_path, line,
+                                   "TLS hostname check disabled (check_hostname = False)"))
+            elif t.attr == "verify_mode" and _is_cert_none(node.value):
+                out.append(Finding("py.tls_unverified_context", "high", rel_path, line,
+                                   "TLS certificate verification disabled (verify_mode = CERT_NONE)"))
+        return out
+    if not isinstance(node, ast.Call):
+        return out
+    name = _call_name(node.func)
+    if name in UNVERIFIED_TLS_FUNCS:
+        out.append(Finding("py.tls_unverified_context", "high", rel_path, line,
+                           f"{name}() creates a context without certificate verification"))
+    elif any(kw.arg == "cert_reqs" and _is_cert_none(kw.value) for kw in node.keywords):
+        out.append(Finding("py.tls_unverified_context", "high", rel_path, line,
+                           "TLS certificate verification disabled (cert_reqs=CERT_NONE)"))
+    if name in SHELL_FUNCS:
+        cmd = _arg(node, 0, "command", "cmd")
+        if not (isinstance(cmd, ast.Constant) and isinstance(cmd.value, str)):
+            out.append(Finding("py.shell_exec_nonliteral", "high", rel_path, line,
+                               f"{name}() runs a non-literal command through a shell"))
+    elif name == "tempfile.mktemp":
+        out.append(Finding("py.insecure_mktemp", "medium", rel_path, line,
+                           "tempfile.mktemp() is race-prone; use mkstemp()/NamedTemporaryFile()"))
+    elif name in REQUESTS_FUNCS and not _has_kw(node, "timeout") and not _has_star_kwargs(node):
+        out.append(Finding("py.requests_no_timeout", "low", rel_path, line,
+                           f"{name}() without timeout= can wait forever"))
+    elif name in ("os.chmod", "os.fchmod", "os.lchmod") or (
+            isinstance(node.func, ast.Attribute) and node.func.attr == "chmod"):
+        if name in ("os.chmod", "os.fchmod", "os.lchmod"):
+            mode = _arg(node, 1, "mode")  # args[0] may be an int fd: never read it as a mode
+        else:  # Path.chmod(mode) / SFTP-style obj.chmod(path, mode)
+            mode = next((a for a in node.args[:2] if isinstance(a, ast.Constant) and type(a.value) is int),
+                        _arg(node, 99, "mode"))
+        if isinstance(mode, ast.Constant) and type(mode.value) is int and mode.value & 0o002:
+            out.append(Finding("py.world_writable_chmod", "medium", rel_path, line,
+                               f"{name}() grants write permission to others (mode {mode.value:#o})"))
+    elif isinstance(node.func, ast.Attribute) and node.func.attr in ("extractall", "extract"):
+        recv = node.func.value
+        is_tar = ((isinstance(recv, ast.Name) and recv.id in tar_names)
+                  or (isinstance(recv, ast.Call) and _call_name(recv.func) in TARFILE_OPENERS))
+        if is_tar and not _has_kw(node, "filter") and not _has_star_kwargs(node):
+            out.append(Finding("py.tarfile_extract_no_filter", "medium", rel_path, line,
+                               f"tarfile {node.func.attr}() without filter= (path traversal; use filter='data')"))
+    return out
+
+
 def audit_python_source(rel_path: str, source: str) -> list[Finding]:
     findings: list[Finding] = []
     try:
@@ -108,7 +252,9 @@ def audit_python_source(rel_path: str, source: str) -> list[Finding]:
                                 "Python source could not be parsed; py.* rules not applied"))
         return findings
 
+    tar_names = _tarfile_names(tree)
     for node in ast.walk(tree):
+        findings.extend(_audit_python_extra(rel_path, node, tar_names))
         if not isinstance(node, ast.Call):
             continue
         name = _call_name(node.func)
@@ -151,6 +297,75 @@ def audit_workflow_source(rel_path: str, source: str) -> list[Finding]:
                 findings.append(Finding("ci.unpinned_action", "medium", rel_path, idx, f"action not pinned to full 40-char commit SHA: {ref}"))
     if not has_permissions:
         findings.append(Finding("ci.missing_permissions", "medium", rel_path, 1, "workflow does not declare top-level least-privilege permissions"))
+    findings.extend(_audit_workflow_extra(rel_path, source))
+    return findings
+
+
+# Attacker-controllable event fields (GitHub's "script injection" guidance). Only
+# interpolation INSIDE a `run:` script is reported; the same value passed through
+# `env:` and read as "$VAR" is the recommended fix and is not reported.
+UNTRUSTED_CONTEXT_RE = re.compile(
+    r"\$\{\{[^}]*?\b("
+    r"github\.head_ref"
+    r"|github\.event\.(?:[\w*-]+\.)*(?:title|display_title|body|message|page_name|head_branch)"
+    r"|github\.event\.(?:[\w*-]+\.)*(?:author|committer)\.(?:name|email)"
+    r"|github\.event\.pull_request\.head\.(?:ref|label|repo\.default_branch)"
+    r")\b")
+RUN_KEY_RE = re.compile(r"^(\s*(?:-\s+)?)run\s*:(.*)$")
+SECRETS_INHERIT_RE = re.compile(r"^\s*secrets\s*:\s*inherit\s*(?:#.*)?$")
+
+
+def _run_script_lines(source: str):
+    """Yield (line_no, text) for every line that is part of a `run:` script value."""
+    lines = source.splitlines()
+    i = 0
+    while i < len(lines):
+        m = RUN_KEY_RE.match(lines[i])
+        if not m:
+            i += 1
+            continue
+        key_col = len(m.group(1))
+        value = m.group(2).strip()
+        i += 1
+        if not value.startswith(("|", ">")):
+            yield i, m.group(2)  # inline scalar on the key line
+            continue
+        while i < len(lines) and (not lines[i].strip() or
+                                  len(lines[i]) - len(lines[i].lstrip(" ")) > key_col):
+            yield i + 1, lines[i]  # block scalar body: shell comments are still expanded by Actions
+            i += 1
+
+
+def _audit_workflow_extra(rel_path: str, source: str) -> list[Finding]:
+    findings: list[Finding] = []
+    for idx, text in _run_script_lines(source):
+        m = UNTRUSTED_CONTEXT_RE.search(text)
+        if m:
+            findings.append(Finding("ci.script_injection", "high", rel_path, idx,
+                                    f"untrusted ${{{{ {m.group(1)} }}}} interpolated into a run: script; "
+                                    "pass it via env: and quote \"$VAR\""))
+    for idx, line in enumerate(source.splitlines(), start=1):
+        if SECRETS_INHERIT_RE.match(line):
+            findings.append(Finding("ci.secrets_inherit", "low", rel_path, idx,
+                                    "reusable workflow call passes every secret (secrets: inherit)"))
+    findings.extend(audit_pipe_to_shell(rel_path, source))
+    return findings
+
+
+PIPE_TO_SHELL_RE = re.compile(
+    r"\b(?:curl|wget)\b[^|;&#]*\|\s*(?:sudo\s+(?:-\S+\s+)*)?(?:env\s+(?:\S+=\S*\s+)*)?(?:ba|z|da|k)?sh\b"
+    r"|\b(?:ba|z|da|k)?sh\s+(?:-\S+\s+)*(?:<\(|[\"']?\$\()\s*(?:curl|wget)\b")
+
+
+def audit_pipe_to_shell(rel_path: str, source: str) -> list[Finding]:
+    """Remote script piped straight into a shell (no pinned version or checksum in between)."""
+    findings: list[Finding] = []
+    for idx, line in enumerate(source.splitlines(), start=1):
+        if line.lstrip().startswith("#"):
+            continue  # shell/Dockerfile/YAML comment: not executed
+        if PIPE_TO_SHELL_RE.search(line):
+            findings.append(Finding("shell.pipe_to_shell", "medium", rel_path, idx,
+                                    "downloaded script executed directly by a shell; pin and verify a checksum first"))
     return findings
 
 
@@ -297,6 +512,9 @@ def _scan_text(rel: str, rel_parts: tuple[str, ...], text: str, trust_suppressio
         findings.extend(audit_workflow_source(rel, text))
     elif name.endswith(".service"):
         findings.extend(audit_systemd_source(rel, text))
+    elif name.endswith((".sh", ".bash")) or name == "Dockerfile" or name.startswith("Dockerfile.") \
+            or name.endswith((".dockerfile", ".Dockerfile")):
+        findings.extend(audit_pipe_to_shell(rel, text))
     return findings
 
 
