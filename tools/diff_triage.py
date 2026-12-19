@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Read-only git diff triage tool for defensive code review and public OSS audits.
 
-Extracts recent diffs from one or more local git repositories, filters out
-low-signal noise (docs, tests, lockfiles, generated code), scores changed files
-by security-relevant path and code signals, optionally merges findings from
-``tools/static_audit.py`` (never silently dropping high findings or coverage
-gaps), redacts common secret formats from excerpts, and emits a bounded top-N
-review bundle (Markdown or JSON).
+Extracts recent diffs from one or more local git repositories (including deleted
+files), filters out low-signal noise (docs, tests, lockfiles, generated code),
+scores changed files by security-relevant path and code signals, optionally
+merges findings from ``tools/static_audit.py`` (never silently dropping high
+findings or coverage gaps), redacts common secret formats in guaranteed linear
+time, and emits a bounded top-N review bundle (Markdown or JSON).
 
 Standard library only. No network access. Cross-platform (Linux / macOS / Windows).
 """
@@ -14,6 +14,7 @@ Standard library only. No network access. Cross-platform (Linux / macOS / Window
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import re
@@ -25,28 +26,32 @@ DEFAULT_TIMEOUT_S = 20
 DEFAULT_TOP_N = 5
 DEFAULT_MAX_EXCERPT = 1800
 MAX_DIFF_BYTES = 2 * 1024 * 1024
+MAX_GAPS_SHOWN = 20
 
 _REF_RE = re.compile(r"^[A-Za-z0-9._/~^@:+-]{1,128}$")
 
-# Multi-layer secret redaction applied BEFORE excerpt truncation.
-_PEM_BLOCK_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)"
+# Linear-time (ReDoS-safe) secret redaction patterns applied BEFORE truncation.
+_PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----")
+_PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----")
+_URL_CRED_RE = re.compile(
+    r"(https?://)([^/\s:@\"'<>]{1,128}):([^/\s@\"'<>]{1,256})@"
 )
 _AUTH_SCHEME_RE = re.compile(
-    r"\b(Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{8,})",
+    r"\b(Bearer|Basic)[ \t]+([A-Za-z0-9._~+/=-]{8,})",
     re.I,
 )
 _KV_SECRET_RE = re.compile(
-    r"""(['"]?[A-Za-z0-9_-]*(?:api[_-]?key|secret|token|password|passwd|private[_-]?key|access[_-]?key)['"]?\s*[:=]\s*['"]?)([^\s'",;}{)\]]{6,})""",
-    re.I,
+    r"""(?i)\b([A-Za-z0-9_]{0,24}(?:api[_-]?key|secret|token|password|passwd|private[_-]?key|access[_-]?key)[A-Za-z0-9_]{0,16})(['"]?[ \t]*[:=][ \t]*['"]?)([^\s'",;}{)\]]{6,})"""
 )
 _KNOWN_TOKEN_RE = re.compile(
     r"\b(?:"
-    r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}"
+    r"gh[pousr]_[A-Za-z0-9]{20,}"
     r"|github_pat_[A-Za-z0-9_]{20,}"
     r"|AKIA[0-9A-Z]{16}"
     r"|AIza[0-9A-Za-z_-]{20,}"
-    r"|sk-[A-Za-z0-9_-]{16,}"
+    r"|sk-(?:proj-)?[A-Za-z0-9_-]{16,}"
+    r"|sk_(?:live|test)_[A-Za-z0-9]{10,}"
+    r"|pk_(?:live|test)_[A-Za-z0-9]{10,}"
     r"|xox[baprs]-[A-Za-z0-9-]{10,}"
     r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
     r")\b"
@@ -78,6 +83,22 @@ _LINE_SIGNALS: list[tuple[str, int, re.Pattern[str]]] = [
     ("exec_deser", 5, re.compile(r"\b(?:subprocess|os\.system|Popen|yaml\.load|marshal\.loads|__import__|importlib)\b")),
     ("path_net", 3, re.compile(r"\b(?:realpath|abspath|symlink|urlopen|redirect|ssrf|sql|cursor\.execute)\b", re.I)),
 ]
+
+
+def _load_static_audit():
+    """Import sibling static_audit.py reliably regardless of current working directory."""
+    try:
+        from tools import static_audit  # type: ignore[import-not-found]
+        return static_audit
+    except ImportError:
+        sibling = Path(__file__).resolve().with_name("static_audit.py")
+        spec = importlib.util.spec_from_file_location("static_audit", sibling)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"cannot load static_audit from {sibling}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules.setdefault("static_audit", mod)
+        spec.loader.exec_module(mod)
+        return mod
 
 
 def _validate_ref(ref: str) -> str:
@@ -116,32 +137,50 @@ def _run_git(
     return raw.decode("utf-8", errors="replace"), truncated
 
 
+def _strip_diff_prefix(path_token: str, prefix: str) -> str:
+    token = path_token.strip()
+    if token.startswith('"') and token.endswith('"') and len(token) >= 2:
+        token = token[1:-1]
+    if token.startswith(prefix):
+        token = token[len(prefix):]
+    return token
+
+
 def _parse_unified_diff(diff_text: str) -> dict[str, dict[str, object]]:
     files: dict[str, dict[str, object]] = {}
     current_path: str | None = None
+    old_path: str | None = None
     in_header = False
+
     for line in diff_text.splitlines():
         if line.startswith("diff --git "):
             current_path = None
+            old_path = None
             in_header = True
             continue
+        if in_header and line.startswith("--- "):
+            raw_old = line[4:].strip()
+            old_path = None if raw_old == "/dev/null" else _strip_diff_prefix(raw_old, "a/")
+            continue
         if in_header and line.startswith("+++ "):
-            target = line[4:].strip()
-            if target == "/dev/null":
-                current_path = None
+            raw_new = line[4:].strip()
+            deleted_file = raw_new == "/dev/null"
+            if deleted_file:
+                current_path = old_path
             else:
-                if target.startswith('"') and target.endswith('"'):
-                    target = target[1:-1]
-                if target.startswith("b/"):
-                    target = target[2:]
-                current_path = target
-                if current_path and current_path not in files:
-                    files[current_path] = {"added": [], "deleted": [], "hunks": []}
+                current_path = _strip_diff_prefix(raw_new, "b/")
+            if current_path and current_path not in files:
+                files[current_path] = {
+                    "added": [],
+                    "deleted": [],
+                    "hunks": [],
+                    "deleted_file": deleted_file,
+                }
+            elif current_path and deleted_file:
+                files[current_path]["deleted_file"] = True
             in_header = False
             continue
-        if current_path is None:
-            continue
-        if line.startswith("--- ") or line.startswith("index "):
+        if current_path is None or in_header:
             continue
         entry = files[current_path]
         if line.startswith("@@ "):
@@ -156,12 +195,33 @@ def _parse_unified_diff(diff_text: str) -> dict[str, dict[str, object]]:
 
 
 def redact_secrets(text: str) -> str:
-    """Redact PEM private keys, auth headers, key/value secrets, and known token prefixes."""
-    out = _PEM_BLOCK_RE.sub("[REDACTED_PRIVATE_KEY]", text)
-    out = _AUTH_SCHEME_RE.sub(r"\1 [REDACTED]", out)
-    out = _KV_SECRET_RE.sub(r"\1[REDACTED]", out)
-    out = _KNOWN_TOKEN_RE.sub("[REDACTED_TOKEN]", out)
-    return out
+    """Redact private keys (PEM/PGP), URL creds, auth headers, KV secrets, and known tokens.
+
+    Uses a single-pass line state machine for multi-line private key blocks and
+    bounded/non-backtracking regexes so very long single lines (e.g. minified
+    assets) run in linear time without catastrophic backtracking.
+    """
+    out_lines: list[str] = []
+    in_key_block = False
+
+    for line in text.splitlines():
+        if in_key_block:
+            if _PEM_END_RE.search(line):
+                in_key_block = False
+            continue
+        if _PEM_BEGIN_RE.search(line):
+            out_lines.append("[REDACTED_PRIVATE_KEY]")
+            if not _PEM_END_RE.search(line):
+                in_key_block = True
+            continue
+
+        s = _URL_CRED_RE.sub(r"\1[REDACTED_USER]:[REDACTED_PASS]@", line)
+        s = _AUTH_SCHEME_RE.sub(r"\1 [REDACTED]", s)
+        s = _KV_SECRET_RE.sub(r"\1\2[REDACTED]", s)
+        s = _KNOWN_TOKEN_RE.sub("[REDACTED_TOKEN]", s)
+        out_lines.append(s)
+
+    return "\n".join(out_lines)
 
 
 def score_file(
@@ -170,6 +230,7 @@ def score_file(
     deleted_lines: list[str],
     hunk_lines: list[str],
     *,
+    deleted_file: bool = False,
     max_excerpt: int = DEFAULT_MAX_EXCERPT,
 ) -> dict[str, object]:
     score = 0
@@ -179,6 +240,9 @@ def score_file(
         ln for ln in (added_lines + deleted_lines) if not _COMMENT_LINE_RE.match(ln)
     ]
     comment_only = bool(added_lines or deleted_lines) and not code_lines
+
+    if deleted_file:
+        matched.append("deleted_file")
 
     if comment_only:
         matched.append("comment_only")
@@ -210,6 +274,7 @@ def score_file(
         "signals": matched,
         "added_lines": len(added_lines),
         "deleted_lines": len(deleted_lines),
+        "deleted_file": deleted_file,
         "excerpt": excerpt,
     }
 
@@ -217,14 +282,19 @@ def score_file(
 def _collect_static_audit(
     repo: Path, changed_paths: set[str]
 ) -> tuple[dict[str, list[dict[str, object]]], list[dict[str, object]]]:
-    from tools import static_audit
+    static_audit = _load_static_audit()
 
     findings_by_path: dict[str, list[dict[str, object]]] = {}
     gaps: list[dict[str, object]] = []
 
     if static_audit._boundary_supported():
         for f in static_audit.audit_directory(repo):
-            rec = {"path": f.path.replace("\\", "/"), "severity": f.severity, "rule": f.rule, "line": f.line}
+            rec = {
+                "path": f.path.replace("\\", "/"),
+                "severity": f.severity,
+                "rule": f.rule,
+                "line": f.line,
+            }
             if static_audit.is_gap(f):
                 gaps.append(rec)
             else:
@@ -233,7 +303,8 @@ def _collect_static_audit(
                 )
         return findings_by_path, gaps
 
-    # Fallback for non-POSIX hosts (e.g. Windows): scan changed non-symlink files inside repo.
+    # Non-POSIX fallback (e.g. Windows): scan changed regular non-symlink files inside repo
+    # using static_audit._scan_text so all rules stay aligned with audit_directory.
     for rel_path in sorted(changed_paths):
         norm = rel_path.replace("\\", "/")
         cand_path = repo / rel_path
@@ -250,20 +321,14 @@ def _collect_static_audit(
             gaps.append({"path": norm, "severity": "info", "rule": "gap:file-too-large", "line": 0})
             continue
         src = resolved.read_text(encoding="utf-8", errors="replace")
-        file_findings = list(static_audit.audit_secrets_source(norm, src))
-        if norm.endswith(".py"):
-            file_findings.extend(static_audit.audit_python_source(norm, src))
-        elif norm.endswith((".yml", ".yaml")) and ".github/workflows/" in norm:
-            file_findings.extend(static_audit.audit_workflow_source(norm, src))
-        elif norm.endswith((".service", ".timer")):
-            file_findings.extend(static_audit.audit_systemd_source(norm, src))
-        elif norm.endswith((".sh", ".bash")):
-            file_findings.extend(static_audit.audit_pipe_to_shell(norm, src))
-        if file_findings:
-            findings_by_path[norm] = [
-                {"severity": f.severity, "rule": f.rule, "line": f.line}
-                for f in file_findings
-            ]
+        rel_parts = tuple(p for p in norm.split("/") if p)
+        file_findings = static_audit._scan_text(norm, rel_parts, src)
+        for f in file_findings:
+            rec = {"severity": f.severity, "rule": f.rule, "line": f.line}
+            if static_audit.is_gap(f):
+                gaps.append({"path": norm, **rec})
+            else:
+                findings_by_path.setdefault(norm, []).append(rec)
     return findings_by_path, gaps
 
 
@@ -318,13 +383,13 @@ def triage_repo(
             data["added"],  # type: ignore[arg-type]
             data["deleted"],  # type: ignore[arg-type]
             data["hunks"],  # type: ignore[arg-type]
+            deleted_file=bool(data.get("deleted_file", False)),
             max_excerpt=max_excerpt,
         )
         item["repo"] = repo.name
         if with_static_audit:
             high_f = [x for x in matched_f if x["severity"] == "high"]
             other_f = [x for x in matched_f if x["severity"] != "high"]
-            # Always keep every high-severity finding; cap only non-high findings.
             kept = high_f + other_f[: max(0, 10 - len(high_f))]
             item["static_findings"] = kept
             if matched_f:
@@ -351,7 +416,9 @@ def triage_repo(
     if with_static_audit:
         out["static_audit_total_findings"] = total_static
         out["static_audit_high_findings"] = total_high
-        out["static_audit_gaps"] = audit_gaps[:20]
+        out["static_audit_gaps_total"] = len(audit_gaps)
+        out["static_audit_gaps_truncated"] = len(audit_gaps) > MAX_GAPS_SHOWN
+        out["static_audit_gaps"] = audit_gaps[:MAX_GAPS_SHOWN]
     return out
 
 
@@ -375,6 +442,8 @@ def triage_repos(
     any_truncated = False
     total_static = 0
     total_high = 0
+    total_gaps = 0
+    any_gaps_truncated = False
     all_gaps: list[dict[str, object]] = []
     repo_names: list[str] = []
     for r in repo_dirs:
@@ -396,6 +465,8 @@ def triage_repos(
         if with_static_audit:
             total_static += int(rep.get("static_audit_total_findings", 0))
             total_high += int(rep.get("static_audit_high_findings", 0))
+            total_gaps += int(rep.get("static_audit_gaps_total", 0))
+            any_gaps_truncated = any_gaps_truncated or bool(rep.get("static_audit_gaps_truncated", False))
             all_gaps.extend(rep.get("static_audit_gaps", []))  # type: ignore[arg-type]
         all_cands.extend(rep["candidates"])  # type: ignore[arg-type]
 
@@ -412,7 +483,9 @@ def triage_repos(
     if with_static_audit:
         out["static_audit_total_findings"] = total_static
         out["static_audit_high_findings"] = total_high
-        out["static_audit_gaps"] = all_gaps[:20]
+        out["static_audit_gaps_total"] = total_gaps
+        out["static_audit_gaps_truncated"] = any_gaps_truncated or len(all_gaps) > MAX_GAPS_SHOWN
+        out["static_audit_gaps"] = all_gaps[:MAX_GAPS_SHOWN]
     return out
 
 
@@ -427,9 +500,12 @@ def format_markdown(report: dict[str, object]) -> str:
     if report.get("diff_truncated"):
         lines.append("- WARNING: diff output exceeded byte cap and was truncated.")
     if "static_audit_total_findings" in report:
+        gaps_note = f"gaps={report.get('static_audit_gaps_total', 0)}"
+        if report.get("static_audit_gaps_truncated"):
+            gaps_note += " [truncated]"
         lines.append(
             f"- static_audit: {report['static_audit_total_findings']} findings "
-            f"(high={report['static_audit_high_findings']}, gaps={len(report.get('static_audit_gaps', []))})"
+            f"(high={report['static_audit_high_findings']}, {gaps_note})"
         )
     lines.append("")
     cands = report["candidates"]

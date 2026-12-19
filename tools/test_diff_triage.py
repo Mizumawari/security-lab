@@ -1,6 +1,8 @@
 import json
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -73,54 +75,93 @@ class DiffTriageTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     diff_triage.triage_repo(repo, bad, "HEAD")
 
-    def test_redacts_json_api_key_bearer_pem_and_known_tokens(self):
+    def test_redacts_secret_key_stripe_pgp_url_creds_bearer_and_pem(self):
         dashes = "-" * 5
         synthetic_pem = (
             f"{dashes}BEGIN RSA " + f"PRIVATE KEY{dashes}\n"
             "MIIBOgIBAAJBALeFakeSyntheticKeyBodyLine1234567890\n"
             f"{dashes}END RSA " + f"PRIVATE KEY{dashes}\n"
         )
+        synthetic_pgp = (
+            f"{dashes}BEGIN PGP " + f"PRIVATE KEY BLOCK{dashes}\n"
+            "lQOYBGFakeSyntheticPgpBodyLine9876543210\n"
+            f"{dashes}END PGP " + f"PRIVATE KEY BLOCK{dashes}\n"
+        )
         synthetic_gh = "ghp_" + "A" * 28
+        synthetic_sk = "sk_" + "live_" + "FakeStripeKey999999"
         raw = (
             '{"api_key": "SYNTH_JSON_KEY_999999"}\n'
+            'SECRET_KEY = "SYNTH_SECRET_KEY_777777"\n'
             "Authorization: Bearer SYNTH_BEARER_TOKEN_888888\n"
+            "dsn = https://alice:SuperFakePass123@db.example.invalid/app\n"
             f"token = {synthetic_gh}\n"
+            f"stripe = {synthetic_sk}\n"
             + synthetic_pem
+            + synthetic_pgp
         )
         redacted = diff_triage.redact_secrets(raw)
-        self.assertNotIn("SYNTH_JSON_KEY_999999", redacted)
-        self.assertNotIn("SYNTH_BEARER_TOKEN_888888", redacted)
-        self.assertNotIn(synthetic_gh, redacted)
-        self.assertNotIn("MIIBOgIBAAJBALeFakeSyntheticKeyBodyLine1234567890", redacted)
-        self.assertIn("[REDACTED_PRIVATE_KEY]", redacted)
+        for leak in (
+            "SYNTH_JSON_KEY_999999",
+            "SYNTH_SECRET_KEY_777777",
+            "SYNTH_BEARER_TOKEN_888888",
+            "SuperFakePass123",
+            synthetic_gh,
+            synthetic_sk,
+            "MIIBOgIBAAJBALeFakeSyntheticKeyBodyLine1234567890",
+            "lQOYBGFakeSyntheticPgpBodyLine9876543210",
+        ):
+            self.assertNotIn(leak, redacted)
+        self.assertEqual(redacted.count("[REDACTED_PRIVATE_KEY]"), 2)
 
-    def test_with_static_audit_preserves_high_on_noise_path_and_multi_repo(self):
+    def test_redaction_linear_time_on_50k_minified_line(self):
+        long_line = "const x = '" + ("a" * 50000) + "';"
+        started = time.monotonic()
+        out = diff_triage.redact_secrets(long_line)
+        elapsed = time.monotonic() - started
+        self.assertEqual(len(out), len(long_line))
+        self.assertLess(elapsed, 1.0, f"redaction took {elapsed:.2f}s on 50k line")
+
+    def test_deleted_security_file_is_preserved_in_diff(self):
         with tempfile.TemporaryDirectory() as tmp:
-            r1 = Path(tmp) / "repo_a"
-            r2 = Path(tmp) / "repo_b"
-            r1.mkdir()
-            r2.mkdir()
-            self._make_synthetic_repo(r1)
-            self._make_synthetic_repo(r2)
-            # Put a high-severity finding inside tests/ (normally noise) to prove it is NOT dropped.
-            (r2 / "tests" / "test_ui.py").write_text(
+            repo = self._make_synthetic_repo(Path(tmp))
+            (repo / "auth" / "permissions.py").unlink()
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-q", "-m", "delete auth middleware")
+
+            rep = diff_triage.triage_repo(repo, "HEAD~1", "HEAD", top_n=5)
+            paths = [c["path"] for c in rep["candidates"]]
+            self.assertIn("auth/permissions.py", paths)
+            item = next(c for c in rep["candidates"] if c["path"] == "auth/permissions.py")
+            self.assertTrue(item["deleted_file"])
+            self.assertIn("deleted_file", item["signals"])
+
+    def test_cli_runs_with_static_audit_from_external_cwd(self):
+        script = Path(diff_triage.__file__).resolve()
+        with tempfile.TemporaryDirectory() as tmp_repo, tempfile.TemporaryDirectory() as other_cwd:
+            repo = self._make_synthetic_repo(Path(tmp_repo))
+            (repo / "tests" / "test_ui.py").write_text(
                 "import pickle\ndef load_it(b):\n    return pickle.loads(b)\n",
                 encoding="utf-8",
             )
-            _git(r2, "add", ".")
-            _git(r2, "commit", "-q", "-m", "add synthetic unsafe deserialization in tests")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-q", "-m", "add synthetic unsafe deserialization in tests")
 
-            rep = diff_triage.triage_repos(
-                [r1, r2], "HEAD~1", "HEAD", top_n=5, with_static_audit=True
+            proc = subprocess.run(
+                [sys.executable, "-B", str(script), str(repo), "--base", "HEAD~1", "--with-static-audit", "--json"],
+                cwd=other_cwd,
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
             )
-            self.assertEqual(rep["repos"], ["repo_a", "repo_b"])
-            self.assertGreaterEqual(rep["static_audit_high_findings"], 1)
-            b_items = [
-                c for c in rep["candidates"]
-                if c["repo"] == "repo_b" and c["path"] == "tests/test_ui.py"
-            ]
-            self.assertEqual(len(b_items), 1)
-            self.assertTrue(any(f["severity"] == "high" for f in b_items[0]["static_findings"]))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            out = json.loads(proc.stdout)
+            self.assertGreaterEqual(out["static_audit_high_findings"], 1)
+            self.assertIn("static_audit_gaps_total", out)
+            self.assertIn("static_audit_gaps_truncated", out)
+            test_items = [c for c in out["candidates"] if c["path"] == "tests/test_ui.py"]
+            self.assertEqual(len(test_items), 1)
+            self.assertTrue(any(f["severity"] == "high" for f in test_items[0]["static_findings"]))
 
     def test_skips_generated_files_and_downgrades_comment_only_changes(self):
         with tempfile.TemporaryDirectory() as tmp:
