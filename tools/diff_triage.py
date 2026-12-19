@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Read-only git diff triage tool for defensive code review and public OSS audits.
 
-Extracts recent diffs from a local git repository, filters out low-signal noise
-(docs, tests, lockfiles), scores changed files by security-relevant path and
-code signals, and emits a bounded top-N review bundle (Markdown or JSON) so
-human reviewers and AI assistants can focus tokens on high-risk changes first.
+Extracts recent diffs from one or more local git repositories, filters out
+low-signal noise (docs, tests, lockfiles, generated code), scores changed files
+by security-relevant path and code signals, optionally merges findings from
+``tools/static_audit.py`` (never silently dropping high findings or coverage
+gaps), redacts common secret formats from excerpts, and emits a bounded top-N
+review bundle (Markdown or JSON).
 
 Standard library only. No network access. Cross-platform (Linux / macOS / Windows).
 """
@@ -25,9 +27,29 @@ DEFAULT_MAX_EXCERPT = 1800
 MAX_DIFF_BYTES = 2 * 1024 * 1024
 
 _REF_RE = re.compile(r"^[A-Za-z0-9._/~^@:+-]{1,128}$")
-_SECRET_REDACT_RE = re.compile(
-    r"((?:api[_-]?key|secret|token|password|passwd|bearer)\s*[:=]\s*['\"]?)([^\s'\",;]{6,})",
+
+# Multi-layer secret redaction applied BEFORE excerpt truncation.
+_PEM_BLOCK_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)"
+)
+_AUTH_SCHEME_RE = re.compile(
+    r"\b(Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{8,})",
     re.I,
+)
+_KV_SECRET_RE = re.compile(
+    r"""(['"]?[A-Za-z0-9_-]*(?:api[_-]?key|secret|token|password|passwd|private[_-]?key|access[_-]?key)['"]?\s*[:=]\s*['"]?)([^\s'",;}{)\]]{6,})""",
+    re.I,
+)
+_KNOWN_TOKEN_RE = re.compile(
+    r"\b(?:"
+    r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}"
+    r"|github_pat_[A-Za-z0-9_]{20,}"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|AIza[0-9A-Za-z_-]{20,}"
+    r"|sk-[A-Za-z0-9_-]{16,}"
+    r"|xox[baprs]-[A-Za-z0-9-]{10,}"
+    r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+    r")\b"
 )
 
 _NOISE_PATH_RE = re.compile(
@@ -59,13 +81,25 @@ _LINE_SIGNALS: list[tuple[str, int, re.Pattern[str]]] = [
 
 
 def _validate_ref(ref: str) -> str:
-    if not isinstance(ref, str) or not ref or ref.startswith("-") or not _REF_RE.match(ref):
+    if (
+        not isinstance(ref, str)
+        or not ref
+        or ref.startswith("-")
+        or ".." in ref
+        or not _REF_RE.match(ref)
+    ):
         raise ValueError(f"invalid git ref: {ref!r}")
     return ref
 
 
-def _run_git(repo: Path, args: list[str], timeout: float = DEFAULT_TIMEOUT_S) -> str:
-    cmd = ["git", "-C", str(repo), *args]
+def _run_git(
+    repo: Path,
+    args: list[str],
+    *,
+    timeout: float = DEFAULT_TIMEOUT_S,
+    max_bytes: int = MAX_DIFF_BYTES,
+) -> tuple[str, bool]:
+    cmd = ["git", "-C", str(repo), "-c", "core.quotepath=false", *args]
     proc = subprocess.run(
         cmd,
         capture_output=True,
@@ -76,26 +110,40 @@ def _run_git(repo: Path, args: list[str], timeout: float = DEFAULT_TIMEOUT_S) ->
         err = proc.stderr.decode("utf-8", errors="replace").strip()
         raise RuntimeError(f"git failed ({proc.returncode}): {err[:300]}")
     raw = proc.stdout
-    if len(raw) > MAX_DIFF_BYTES:
-        raw = raw[:MAX_DIFF_BYTES]
-    return raw.decode("utf-8", errors="replace")
+    truncated = len(raw) > max_bytes
+    if truncated:
+        raw = raw[:max_bytes]
+    return raw.decode("utf-8", errors="replace"), truncated
 
 
 def _parse_unified_diff(diff_text: str) -> dict[str, dict[str, object]]:
     files: dict[str, dict[str, object]] = {}
     current_path: str | None = None
+    in_header = False
     for line in diff_text.splitlines():
         if line.startswith("diff --git "):
-            parts = line.split(" b/", 1)
-            current_path = parts[1].strip() if len(parts) == 2 else None
-            if current_path and current_path not in files:
-                files[current_path] = {"added": [], "deleted": [], "hunks": []}
+            current_path = None
+            in_header = True
+            continue
+        if in_header and line.startswith("+++ "):
+            target = line[4:].strip()
+            if target == "/dev/null":
+                current_path = None
+            else:
+                if target.startswith('"') and target.endswith('"'):
+                    target = target[1:-1]
+                if target.startswith("b/"):
+                    target = target[2:]
+                current_path = target
+                if current_path and current_path not in files:
+                    files[current_path] = {"added": [], "deleted": [], "hunks": []}
+            in_header = False
             continue
         if current_path is None:
             continue
-        entry = files[current_path]
-        if line.startswith("+++ ") or line.startswith("--- ") or line.startswith("index "):
+        if line.startswith("--- ") or line.startswith("index "):
             continue
+        entry = files[current_path]
         if line.startswith("@@ "):
             entry["hunks"].append(line)  # type: ignore[union-attr]
         elif line.startswith("+"):
@@ -107,8 +155,13 @@ def _parse_unified_diff(diff_text: str) -> dict[str, dict[str, object]]:
     return files
 
 
-def _redact(text: str) -> str:
-    return _SECRET_REDACT_RE.sub(r"\1[REDACTED]", text)
+def redact_secrets(text: str) -> str:
+    """Redact PEM private keys, auth headers, key/value secrets, and known token prefixes."""
+    out = _PEM_BLOCK_RE.sub("[REDACTED_PRIVATE_KEY]", text)
+    out = _AUTH_SCHEME_RE.sub(r"\1 [REDACTED]", out)
+    out = _KV_SECRET_RE.sub(r"\1[REDACTED]", out)
+    out = _KNOWN_TOKEN_RE.sub("[REDACTED_TOKEN]", out)
+    return out
 
 
 def score_file(
@@ -147,7 +200,7 @@ def score_file(
         if total_changed > 0:
             score += min(3, 1 + total_changed // 25)
 
-    excerpt = _redact("\n".join(hunk_lines))
+    excerpt = redact_secrets("\n".join(hunk_lines))
     if len(excerpt) > max_excerpt:
         excerpt = excerpt[:max_excerpt] + "\n... [truncated]"
 
@@ -161,6 +214,59 @@ def score_file(
     }
 
 
+def _collect_static_audit(
+    repo: Path, changed_paths: set[str]
+) -> tuple[dict[str, list[dict[str, object]]], list[dict[str, object]]]:
+    from tools import static_audit
+
+    findings_by_path: dict[str, list[dict[str, object]]] = {}
+    gaps: list[dict[str, object]] = []
+
+    if static_audit._boundary_supported():
+        for f in static_audit.audit_directory(repo):
+            rec = {"path": f.path.replace("\\", "/"), "severity": f.severity, "rule": f.rule, "line": f.line}
+            if static_audit.is_gap(f):
+                gaps.append(rec)
+            else:
+                findings_by_path.setdefault(rec["path"], []).append(
+                    {"severity": f.severity, "rule": f.rule, "line": f.line}
+                )
+        return findings_by_path, gaps
+
+    # Fallback for non-POSIX hosts (e.g. Windows): scan changed non-symlink files inside repo.
+    for rel_path in sorted(changed_paths):
+        norm = rel_path.replace("\\", "/")
+        cand_path = repo / rel_path
+        if cand_path.is_symlink():
+            gaps.append({"path": norm, "severity": "info", "rule": "gap:symlink-skipped", "line": 0})
+            continue
+        if not cand_path.is_file():
+            continue
+        resolved = cand_path.resolve()
+        if not resolved.is_relative_to(repo):
+            gaps.append({"path": norm, "severity": "info", "rule": "gap:outside-root", "line": 0})
+            continue
+        if resolved.stat().st_size > static_audit.MAX_FILE_BYTES:
+            gaps.append({"path": norm, "severity": "info", "rule": "gap:file-too-large", "line": 0})
+            continue
+        src = resolved.read_text(encoding="utf-8", errors="replace")
+        file_findings = list(static_audit.audit_secrets_source(norm, src))
+        if norm.endswith(".py"):
+            file_findings.extend(static_audit.audit_python_source(norm, src))
+        elif norm.endswith((".yml", ".yaml")) and ".github/workflows/" in norm:
+            file_findings.extend(static_audit.audit_workflow_source(norm, src))
+        elif norm.endswith((".service", ".timer")):
+            file_findings.extend(static_audit.audit_systemd_source(norm, src))
+        elif norm.endswith((".sh", ".bash")):
+            file_findings.extend(static_audit.audit_pipe_to_shell(norm, src))
+        if file_findings:
+            findings_by_path[norm] = [
+                {"severity": f.severity, "rule": f.rule, "line": f.line}
+                for f in file_findings
+            ]
+    return findings_by_path, gaps
+
+
 def triage_repo(
     repo_dir: str | os.PathLike[str],
     base_ref: str = "HEAD~1",
@@ -170,65 +276,45 @@ def triage_repo(
     include_tests: bool = False,
     with_static_audit: bool = False,
     max_excerpt: int = DEFAULT_MAX_EXCERPT,
+    max_diff_bytes: int = MAX_DIFF_BYTES,
     timeout: float = DEFAULT_TIMEOUT_S,
 ) -> dict[str, object]:
-    repo = Path(repo_dir).resolve()
-    if not repo.is_dir():
-        raise ValueError(f"not a directory: {repo_dir}")
+    raw_repo = Path(repo_dir)
+    if raw_repo.is_symlink() or not raw_repo.is_dir():
+        raise ValueError(f"not a regular directory: {repo_dir}")
+    repo = raw_repo.resolve()
     base = _validate_ref(base_ref)
     head = _validate_ref(head_ref)
     if not (1 <= top_n <= 50):
         raise ValueError("top_n must be between 1 and 50")
 
-    diff_text = _run_git(
+    diff_text, diff_truncated = _run_git(
         repo,
-        ["diff", "--unified=1", "--no-color", "--no-ext-diff", f"{base}..{head}", "--"],
+        ["diff", "--unified=1", "--no-color", "--no-ext-diff", "--no-renames", f"{base}..{head}", "--"],
         timeout=timeout,
+        max_bytes=max_diff_bytes,
     )
     parsed = _parse_unified_diff(diff_text)
 
     findings_by_path: dict[str, list[dict[str, object]]] = {}
+    audit_gaps: list[dict[str, object]] = []
     if with_static_audit:
-        from tools import static_audit
-
-        if static_audit._boundary_supported():
-            for f in static_audit.audit_directory(repo):
-                if static_audit.is_gap(f):
-                    continue
-                norm = f.path.replace("\\", "/")
-                findings_by_path.setdefault(norm, []).append(
-                    {"severity": f.severity, "rule": f.rule, "line": f.line}
-                )
-        else:
-            # Fallback for non-POSIX hosts (e.g. Windows): scan only changed
-            # non-symlink files contained inside repo.
-            for rel_path in parsed:
-                cand_path = repo / rel_path
-                if not cand_path.is_file() or cand_path.is_symlink():
-                    continue
-                resolved = cand_path.resolve()
-                if not resolved.is_relative_to(repo):
-                    continue
-                if resolved.stat().st_size > static_audit.MAX_FILE_BYTES:
-                    continue
-                src = resolved.read_text(encoding="utf-8", errors="replace")
-                file_findings = list(static_audit.audit_secrets_source(rel_path, src))
-                if rel_path.endswith(".py"):
-                    file_findings.extend(static_audit.audit_python_source(rel_path, src))
-                if file_findings:
-                    findings_by_path[rel_path.replace("\\", "/")] = [
-                        {"severity": f.severity, "rule": f.rule, "line": f.line}
-                        for f in file_findings
-                    ]
+        findings_by_path, audit_gaps = _collect_static_audit(repo, set(parsed.keys()))
 
     skipped_noise = 0
     scored: list[dict[str, object]] = []
     for rel_path, data in parsed.items():
-        if not include_tests and _NOISE_PATH_RE.search(rel_path):
+        norm = rel_path.replace("\\", "/")
+        matched_f = findings_by_path.get(norm, []) if with_static_audit else []
+        has_high_finding = any(x["severity"] == "high" for x in matched_f)
+
+        # Never silently skip a file that has a high-severity static_audit finding.
+        if not include_tests and _NOISE_PATH_RE.search(norm) and not has_high_finding:
             skipped_noise += 1
             continue
+
         item = score_file(
-            rel_path,
+            norm,
             data["added"],  # type: ignore[arg-type]
             data["deleted"],  # type: ignore[arg-type]
             data["hunks"],  # type: ignore[arg-type]
@@ -236,23 +322,37 @@ def triage_repo(
         )
         item["repo"] = repo.name
         if with_static_audit:
-            matched_f = findings_by_path.get(rel_path.replace("\\", "/"), [])
-            item["static_findings"] = matched_f[:10]
+            high_f = [x for x in matched_f if x["severity"] == "high"]
+            other_f = [x for x in matched_f if x["severity"] != "high"]
+            # Always keep every high-severity finding; cap only non-high findings.
+            kept = high_f + other_f[: max(0, 10 - len(high_f))]
+            item["static_findings"] = kept
             if matched_f:
                 boost = sum(6 if x["severity"] == "high" else 3 for x in matched_f)
-                item["score"] = int(item["score"]) + min(boost, 12)
-                item["signals"].append(f"static_audit({len(matched_f)})")  # type: ignore[union-attr]
+                item["score"] = int(item["score"]) + min(boost, 18)
+                item["signals"].append(  # type: ignore[union-attr]
+                    f"static_audit(high={len(high_f)},total={len(matched_f)})"
+                )
         scored.append(item)
 
     scored.sort(key=lambda x: (-int(x["score"]), str(x["path"])))
-    return {
+    total_static = sum(len(v) for v in findings_by_path.values())
+    total_high = sum(1 for v in findings_by_path.values() for x in v if x["severity"] == "high")
+
+    out: dict[str, object] = {
         "repo": repo.name,
         "base": base,
         "head": head,
         "total_changed_files": len(parsed),
         "skipped_noise_files": skipped_noise,
+        "diff_truncated": diff_truncated,
         "candidates": scored[:top_n],
     }
+    if with_static_audit:
+        out["static_audit_total_findings"] = total_static
+        out["static_audit_high_findings"] = total_high
+        out["static_audit_gaps"] = audit_gaps[:20]
+    return out
 
 
 def triage_repos(
@@ -264,6 +364,7 @@ def triage_repos(
     include_tests: bool = False,
     with_static_audit: bool = False,
     max_excerpt: int = DEFAULT_MAX_EXCERPT,
+    max_diff_bytes: int = MAX_DIFF_BYTES,
     timeout: float = DEFAULT_TIMEOUT_S,
 ) -> dict[str, object]:
     if not repo_dirs:
@@ -271,6 +372,10 @@ def triage_repos(
     all_cands: list[dict[str, object]] = []
     total_changed = 0
     total_skipped = 0
+    any_truncated = False
+    total_static = 0
+    total_high = 0
+    all_gaps: list[dict[str, object]] = []
     repo_names: list[str] = []
     for r in repo_dirs:
         rep = triage_repo(
@@ -281,22 +386,34 @@ def triage_repos(
             include_tests=include_tests,
             with_static_audit=with_static_audit,
             max_excerpt=max_excerpt,
+            max_diff_bytes=max_diff_bytes,
             timeout=timeout,
         )
         repo_names.append(str(rep["repo"]))
         total_changed += int(rep["total_changed_files"])
         total_skipped += int(rep["skipped_noise_files"])
+        any_truncated = any_truncated or bool(rep["diff_truncated"])
+        if with_static_audit:
+            total_static += int(rep.get("static_audit_total_findings", 0))
+            total_high += int(rep.get("static_audit_high_findings", 0))
+            all_gaps.extend(rep.get("static_audit_gaps", []))  # type: ignore[arg-type]
         all_cands.extend(rep["candidates"])  # type: ignore[arg-type]
 
     all_cands.sort(key=lambda x: (-int(x["score"]), str(x.get("repo", "")), str(x["path"])))
-    return {
+    out: dict[str, object] = {
         "repos": repo_names,
         "base": _validate_ref(base_ref),
         "head": _validate_ref(head_ref),
         "total_changed_files": total_changed,
         "skipped_noise_files": total_skipped,
+        "diff_truncated": any_truncated,
         "candidates": all_cands[:top_n],
     }
+    if with_static_audit:
+        out["static_audit_total_findings"] = total_static
+        out["static_audit_high_findings"] = total_high
+        out["static_audit_gaps"] = all_gaps[:20]
+    return out
 
 
 def format_markdown(report: dict[str, object]) -> str:
@@ -306,8 +423,15 @@ def format_markdown(report: dict[str, object]) -> str:
         "",
         f"- Repos: {', '.join(str(r) for r in repos)}",  # type: ignore[union-attr]
         f"- Changed files: {report['total_changed_files']} (skipped noise: {report['skipped_noise_files']})",
-        "",
     ]
+    if report.get("diff_truncated"):
+        lines.append("- WARNING: diff output exceeded byte cap and was truncated.")
+    if "static_audit_total_findings" in report:
+        lines.append(
+            f"- static_audit: {report['static_audit_total_findings']} findings "
+            f"(high={report['static_audit_high_findings']}, gaps={len(report.get('static_audit_gaps', []))})"
+        )
+    lines.append("")
     cands = report["candidates"]
     if not cands:
         lines.append("No non-noise changed files found.")

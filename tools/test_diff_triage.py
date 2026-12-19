@@ -36,7 +36,6 @@ class DiffTriageTest(unittest.TestCase):
         _git(root, "add", ".")
         _git(root, "commit", "-q", "-m", "initial")
 
-        # Second commit: security-sensitive auth change + low-risk UI change + noise
         (root / "auth" / "permissions.py").write_text(
             "def can_transfer(role, token, nonce):\n"
             "    if not verify_signature(token, nonce):\n"
@@ -59,6 +58,7 @@ class DiffTriageTest(unittest.TestCase):
             report = diff_triage.triage_repo(repo, "HEAD~1", "HEAD", top_n=5)
             self.assertEqual(report["total_changed_files"], 4)
             self.assertEqual(report["skipped_noise_files"], 2)
+            self.assertFalse(report["diff_truncated"])
             cands = report["candidates"]
             self.assertEqual(len(cands), 2)
             self.assertEqual(cands[0]["path"], "auth/permissions.py")
@@ -66,39 +66,35 @@ class DiffTriageTest(unittest.TestCase):
             self.assertTrue(any(s.startswith("path:auth_perm") for s in cands[0]["signals"]))
             self.assertTrue(any(s.startswith("code:sig_nonce") for s in cands[0]["signals"]))
 
-    def test_rejects_flag_injection_refs(self):
+    def test_rejects_flag_and_range_injection_refs(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = self._make_synthetic_repo(Path(tmp))
-            for bad in ("--upload-pack=evil", "-n", "", "HEAD;rm"):
+            for bad in ("--upload-pack=evil", "-n", "", "HEAD;rm", "HEAD~2..HEAD"):
                 with self.assertRaises(ValueError):
                     diff_triage.triage_repo(repo, bad, "HEAD")
 
-    def test_cli_json_output_and_redaction(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = self._make_synthetic_repo(Path(tmp))
-            (repo / "auth" / "permissions.py").write_text(
-                "api_key='SYNTHETIC_FAKE_TOKEN_123456'\n", encoding="utf-8"
-            )
-            _git(repo, "add", ".")
-            _git(repo, "commit", "-q", "-m", "synthetic token test")
+    def test_redacts_json_api_key_bearer_pem_and_known_tokens(self):
+        dashes = "-" * 5
+        synthetic_pem = (
+            f"{dashes}BEGIN RSA " + f"PRIVATE KEY{dashes}\n"
+            "MIIBOgIBAAJBALeFakeSyntheticKeyBodyLine1234567890\n"
+            f"{dashes}END RSA " + f"PRIVATE KEY{dashes}\n"
+        )
+        synthetic_gh = "ghp_" + "A" * 28
+        raw = (
+            '{"api_key": "SYNTH_JSON_KEY_999999"}\n'
+            "Authorization: Bearer SYNTH_BEARER_TOKEN_888888\n"
+            f"token = {synthetic_gh}\n"
+            + synthetic_pem
+        )
+        redacted = diff_triage.redact_secrets(raw)
+        self.assertNotIn("SYNTH_JSON_KEY_999999", redacted)
+        self.assertNotIn("SYNTH_BEARER_TOKEN_888888", redacted)
+        self.assertNotIn(synthetic_gh, redacted)
+        self.assertNotIn("MIIBOgIBAAJBALeFakeSyntheticKeyBodyLine1234567890", redacted)
+        self.assertIn("[REDACTED_PRIVATE_KEY]", redacted)
 
-            buf: list[str] = []
-            orig_print = print
-            try:
-                import builtins
-                builtins.print = lambda *a, **k: buf.append(" ".join(str(x) for x in a))
-                rc = diff_triage.main([str(repo), "--base", "HEAD~1", "--json"])
-            finally:
-                import builtins
-                builtins.print = orig_print
-
-            self.assertEqual(rc, 0)
-            out = json.loads("\n".join(buf))
-            self.assertEqual(out["candidates"][0]["path"], "auth/permissions.py")
-            self.assertNotIn("SYNTHETIC_FAKE_TOKEN_123456", out["candidates"][0]["excerpt"])
-            self.assertIn("[REDACTED]", out["candidates"][0]["excerpt"])
-
-    def test_with_static_audit_and_multi_repo(self):
+    def test_with_static_audit_preserves_high_on_noise_path_and_multi_repo(self):
         with tempfile.TemporaryDirectory() as tmp:
             r1 = Path(tmp) / "repo_a"
             r2 = Path(tmp) / "repo_b"
@@ -106,22 +102,25 @@ class DiffTriageTest(unittest.TestCase):
             r2.mkdir()
             self._make_synthetic_repo(r1)
             self._make_synthetic_repo(r2)
-            # Introduce a synthetic high-severity pattern in repo_b
-            (r2 / "ui" / "banner.py").write_text(
+            # Put a high-severity finding inside tests/ (normally noise) to prove it is NOT dropped.
+            (r2 / "tests" / "test_ui.py").write_text(
                 "import pickle\ndef load_it(b):\n    return pickle.loads(b)\n",
                 encoding="utf-8",
             )
             _git(r2, "add", ".")
-            _git(r2, "commit", "-q", "-m", "add synthetic unsafe deserialization")
+            _git(r2, "commit", "-q", "-m", "add synthetic unsafe deserialization in tests")
 
             rep = diff_triage.triage_repos(
                 [r1, r2], "HEAD~1", "HEAD", top_n=5, with_static_audit=True
             )
             self.assertEqual(rep["repos"], ["repo_a", "repo_b"])
-            b_items = [c for c in rep["candidates"] if c["repo"] == "repo_b" and c["path"] == "ui/banner.py"]
+            self.assertGreaterEqual(rep["static_audit_high_findings"], 1)
+            b_items = [
+                c for c in rep["candidates"]
+                if c["repo"] == "repo_b" and c["path"] == "tests/test_ui.py"
+            ]
             self.assertEqual(len(b_items), 1)
-            self.assertTrue(b_items[0]["static_findings"])
-            self.assertTrue(any(s.startswith("static_audit(") for s in b_items[0]["signals"]))
+            self.assertTrue(any(f["severity"] == "high" for f in b_items[0]["static_findings"]))
 
     def test_skips_generated_files_and_downgrades_comment_only_changes(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -148,6 +147,12 @@ class DiffTriageTest(unittest.TestCase):
             oracle = next(c for c in rep["candidates"] if c["path"] == "auth/oracle.sol")
             self.assertEqual(oracle["score"], 0)
             self.assertEqual(oracle["signals"], ["comment_only"])
+
+    def test_diff_truncated_flag_set_when_exceeding_byte_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._make_synthetic_repo(Path(tmp))
+            rep = diff_triage.triage_repo(repo, "HEAD~1", "HEAD", max_diff_bytes=64)
+            self.assertTrue(rep["diff_truncated"])
 
 
 if __name__ == "__main__":
