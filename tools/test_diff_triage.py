@@ -38,8 +38,9 @@ class DiffTriageTest(unittest.TestCase):
 
         # Second commit: security-sensitive auth change + low-risk UI change + noise
         (root / "auth" / "permissions.py").write_text(
-            "def can_transfer(role, token):\n"
-            "    # authorize subaccount transfer with hmac nonce verify_signature\n"
+            "def can_transfer(role, token, nonce):\n"
+            "    if not verify_signature(token, nonce):\n"
+            "        return False\n"
             "    if role == 'read_only':\n"
             "        return bypass_check(token)\n"
             "    return True\n",
