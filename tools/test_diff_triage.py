@@ -97,6 +97,31 @@ class DiffTriageTest(unittest.TestCase):
             self.assertNotIn("SYNTHETIC_FAKE_TOKEN_123456", out["candidates"][0]["excerpt"])
             self.assertIn("[REDACTED]", out["candidates"][0]["excerpt"])
 
+    def test_with_static_audit_and_multi_repo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r1 = Path(tmp) / "repo_a"
+            r2 = Path(tmp) / "repo_b"
+            r1.mkdir()
+            r2.mkdir()
+            self._make_synthetic_repo(r1)
+            self._make_synthetic_repo(r2)
+            # Introduce a synthetic high-severity pattern in repo_b
+            (r2 / "ui" / "banner.py").write_text(
+                "import pickle\ndef load_it(b):\n    return pickle.loads(b)\n",
+                encoding="utf-8",
+            )
+            _git(r2, "add", ".")
+            _git(r2, "commit", "-q", "-m", "add synthetic unsafe deserialization")
+
+            rep = diff_triage.triage_repos(
+                [r1, r2], "HEAD~1", "HEAD", top_n=5, with_static_audit=True
+            )
+            self.assertEqual(rep["repos"], ["repo_a", "repo_b"])
+            b_items = [c for c in rep["candidates"] if c["repo"] == "repo_b" and c["path"] == "ui/banner.py"]
+            self.assertEqual(len(b_items), 1)
+            self.assertTrue(b_items[0]["static_findings"])
+            self.assertTrue(any(s.startswith("static_audit(") for s in b_items[0]["signals"]))
+
 
 if __name__ == "__main__":
     unittest.main()

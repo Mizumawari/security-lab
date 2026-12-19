@@ -158,6 +158,7 @@ def triage_repo(
     *,
     top_n: int = DEFAULT_TOP_N,
     include_tests: bool = False,
+    with_static_audit: bool = False,
     max_excerpt: int = DEFAULT_MAX_EXCERPT,
     timeout: float = DEFAULT_TIMEOUT_S,
 ) -> dict[str, object]:
@@ -176,6 +177,18 @@ def triage_repo(
     )
     parsed = _parse_unified_diff(diff_text)
 
+    findings_by_path: dict[str, list[dict[str, object]]] = {}
+    if with_static_audit:
+        from tools import static_audit
+
+        for f in static_audit.audit_directory(repo):
+            if static_audit.is_gap(f):
+                continue
+            norm = f.path.replace("\\", "/")
+            findings_by_path.setdefault(norm, []).append(
+                {"severity": f.severity, "rule": f.rule, "line": f.line}
+            )
+
     skipped_noise = 0
     scored: list[dict[str, object]] = []
     for rel_path, data in parsed.items():
@@ -189,10 +202,19 @@ def triage_repo(
             data["hunks"],  # type: ignore[arg-type]
             max_excerpt=max_excerpt,
         )
+        item["repo"] = repo.name
+        if with_static_audit:
+            matched_f = findings_by_path.get(rel_path.replace("\\", "/"), [])
+            item["static_findings"] = matched_f[:10]
+            if matched_f:
+                boost = sum(6 if x["severity"] == "high" else 3 for x in matched_f)
+                item["score"] = int(item["score"]) + min(boost, 12)
+                item["signals"].append(f"static_audit({len(matched_f)})")  # type: ignore[union-attr]
         scored.append(item)
 
     scored.sort(key=lambda x: (-int(x["score"]), str(x["path"])))
     return {
+        "repo": repo.name,
         "base": base,
         "head": head,
         "total_changed_files": len(parsed),
@@ -201,10 +223,56 @@ def triage_repo(
     }
 
 
+def triage_repos(
+    repo_dirs: list[str | os.PathLike[str]],
+    base_ref: str = "HEAD~1",
+    head_ref: str = "HEAD",
+    *,
+    top_n: int = DEFAULT_TOP_N,
+    include_tests: bool = False,
+    with_static_audit: bool = False,
+    max_excerpt: int = DEFAULT_MAX_EXCERPT,
+    timeout: float = DEFAULT_TIMEOUT_S,
+) -> dict[str, object]:
+    if not repo_dirs:
+        raise ValueError("at least one repo is required")
+    all_cands: list[dict[str, object]] = []
+    total_changed = 0
+    total_skipped = 0
+    repo_names: list[str] = []
+    for r in repo_dirs:
+        rep = triage_repo(
+            r,
+            base_ref,
+            head_ref,
+            top_n=top_n,
+            include_tests=include_tests,
+            with_static_audit=with_static_audit,
+            max_excerpt=max_excerpt,
+            timeout=timeout,
+        )
+        repo_names.append(str(rep["repo"]))
+        total_changed += int(rep["total_changed_files"])
+        total_skipped += int(rep["skipped_noise_files"])
+        all_cands.extend(rep["candidates"])  # type: ignore[arg-type]
+
+    all_cands.sort(key=lambda x: (-int(x["score"]), str(x.get("repo", "")), str(x["path"])))
+    return {
+        "repos": repo_names,
+        "base": _validate_ref(base_ref),
+        "head": _validate_ref(head_ref),
+        "total_changed_files": total_changed,
+        "skipped_noise_files": total_skipped,
+        "candidates": all_cands[:top_n],
+    }
+
+
 def format_markdown(report: dict[str, object]) -> str:
+    repos = report.get("repos") or [report.get("repo", "")]
     lines = [
         f"# Diff Security Triage (`{report['base']}..{report['head']}`)",
         "",
+        f"- Repos: {', '.join(str(r) for r in repos)}",  # type: ignore[union-attr]
         f"- Changed files: {report['total_changed_files']} (skipped noise: {report['skipped_noise_files']})",
         "",
     ]
@@ -212,12 +280,13 @@ def format_markdown(report: dict[str, object]) -> str:
     if not cands:
         lines.append("No non-noise changed files found.")
         return "\n".join(lines)
-    lines.append("| Rank | Score | File | +/- | Signals |")
+    lines.append("| Rank | Score | Repo / File | +/- | Signals |")
     lines.append("|---:|---:|---|---|---|")
     for idx, c in enumerate(cands, 1):  # type: ignore[arg-type]
         sigs = ", ".join(c["signals"]) if c["signals"] else "-"
+        label = f"{c['repo']}:{c['path']}" if c.get("repo") else str(c["path"])
         lines.append(
-            f"| {idx} | {c['score']} | `{c['path']}` | +{c['added_lines']}/-{c['deleted_lines']} | {sigs} |"
+            f"| {idx} | {c['score']} | `{label}` | +{c['added_lines']}/-{c['deleted_lines']} | {sigs} |"
         )
     return "\n".join(lines)
 
@@ -226,22 +295,38 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(
         description="Rank recent git diff files by security review priority (read-only)."
     )
-    p.add_argument("repo", help="Path to local git repository")
+    p.add_argument("repos", nargs="+", help="Path(s) to one or more local git repositories")
     p.add_argument("--base", default="HEAD~1", help="Base git ref (default: HEAD~1)")
     p.add_argument("--head", default="HEAD", help="Head git ref (default: HEAD)")
     p.add_argument("--top", type=int, default=DEFAULT_TOP_N, help="Max candidates to output (1-50)")
     p.add_argument("--include-tests", action="store_true", help="Include test/doc files")
+    p.add_argument(
+        "--with-static-audit",
+        action="store_true",
+        help="Also run static_audit.py and merge findings into candidate scores",
+    )
     p.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON bundle")
     args = p.parse_args(argv)
 
     try:
-        report = triage_repo(
-            args.repo,
-            args.base,
-            args.head,
-            top_n=args.top,
-            include_tests=args.include_tests,
-        )
+        if len(args.repos) == 1:
+            report = triage_repo(
+                args.repos[0],
+                args.base,
+                args.head,
+                top_n=args.top,
+                include_tests=args.include_tests,
+                with_static_audit=args.with_static_audit,
+            )
+        else:
+            report = triage_repos(
+                args.repos,
+                args.base,
+                args.head,
+                top_n=args.top,
+                include_tests=args.include_tests,
+                with_static_audit=args.with_static_audit,
+            )
     except (ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
