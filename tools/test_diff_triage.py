@@ -92,6 +92,8 @@ class DiffTriageTest(unittest.TestCase):
         raw = (
             '{"api_key": "SYNTH_JSON_KEY_999999"}\n'
             'SECRET_KEY = "SYNTH_SECRET_KEY_777777"\n'
+            'password = "my spaced synthetic pass 42"\n'
+            "db_password: 'another spaced fake secret'\n"
             "Authorization: Bearer SYNTH_BEARER_TOKEN_888888\n"
             "dsn = https://alice:SuperFakePass123@db.example.invalid/app\n"
             f"token = {synthetic_gh}\n"
@@ -103,6 +105,9 @@ class DiffTriageTest(unittest.TestCase):
         for leak in (
             "SYNTH_JSON_KEY_999999",
             "SYNTH_SECRET_KEY_777777",
+            "my spaced synthetic pass 42",
+            "spaced",
+            "another spaced fake secret",
             "SYNTH_BEARER_TOKEN_888888",
             "SuperFakePass123",
             synthetic_gh,
@@ -194,6 +199,30 @@ class DiffTriageTest(unittest.TestCase):
             repo = self._make_synthetic_repo(Path(tmp))
             rep = diff_triage.triage_repo(repo, "HEAD~1", "HEAD", max_diff_bytes=64)
             self.assertTrue(rep["diff_truncated"])
+
+    def test_binary_and_mode_change_files_preserved_and_scope_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._make_synthetic_repo(Path(tmp))
+            (repo / "auth" / "blob.bin").write_bytes(b"\x00\x01\x02\x03\xff\xfe")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-q", "-m", "add binary")
+
+            # Modify binary + mode-only change on ui/banner.py
+            (repo / "auth" / "blob.bin").write_bytes(b"\x00\x01\x02\x04\xaa\xbb")
+            _git(repo, "update-index", "--chmod=+x", "ui/banner.py")
+            _git(repo, "add", "auth/blob.bin")
+            _git(repo, "commit", "-q", "-m", "binary and mode change")
+
+            rep = diff_triage.triage_repo(
+                repo, "HEAD~1", "HEAD", top_n=10, with_static_audit=True
+            )
+            self.assertEqual(rep["total_changed_files"], 2)
+            self.assertIn(rep["static_audit_scope"], ("full_repo", "changed_files_only"))
+            by_path = {c["path"]: c for c in rep["candidates"]}
+            self.assertIn("auth/blob.bin", by_path)
+            self.assertTrue(by_path["auth/blob.bin"]["binary"])
+            self.assertIn("ui/banner.py", by_path)
+            self.assertTrue(by_path["ui/banner.py"]["mode_change"])
 
 
 if __name__ == "__main__":

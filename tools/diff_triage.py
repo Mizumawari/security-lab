@@ -40,6 +40,9 @@ _AUTH_SCHEME_RE = re.compile(
     r"\b(Bearer|Basic)[ \t]+([A-Za-z0-9._~+/=-]{8,})",
     re.I,
 )
+_KV_QUOTED_SECRET_RE = re.compile(
+    r"""(?i)\b([A-Za-z0-9_]{0,24}(?:api[_-]?key|secret|token|password|passwd|private[_-]?key|access[_-]?key)[A-Za-z0-9_]{0,16})(['"]?[ \t]*[:=][ \t]*)(?:"[^"\r\n]{1,256}"|'[^'\r\n]{1,256}')"""
+)
 _KV_SECRET_RE = re.compile(
     r"""(?i)\b([A-Za-z0-9_]{0,24}(?:api[_-]?key|secret|token|password|passwd|private[_-]?key|access[_-]?key)[A-Za-z0-9_]{0,16})(['"]?[ \t]*[:=][ \t]*['"]?)([^\s'",;}{)\]]{6,})"""
 )
@@ -146,9 +149,40 @@ def _strip_diff_prefix(path_token: str, prefix: str) -> str:
     return token
 
 
+def _extract_diff_git_path(header_line: str) -> str | None:
+    """Extract path from `diff --git a/<p> b/<p>` (used when --no-renames is active)."""
+    rest = header_line[len("diff --git "):].strip()
+    if rest.startswith('"') and '" "' in rest:
+        _, right = rest.split('" "', 1)
+        return _strip_diff_prefix('"' + right, "b/")
+    # With --no-renames, a/<p> and b/<p> have identical <p>, so split at midpoint.
+    if rest.startswith("a/"):
+        mid = len(rest) // 2
+        if rest[mid : mid + 3] == " b/" and rest[2:mid] == rest[mid + 3 :]:
+            return rest[2:mid]
+    parts = rest.rsplit(" b/", 1)
+    return parts[1].strip() if len(parts) == 2 else None
+
+
+def _ensure_file_entry(
+    files: dict[str, dict[str, object]], path: str
+) -> dict[str, object]:
+    if path not in files:
+        files[path] = {
+            "added": [],
+            "deleted": [],
+            "hunks": [],
+            "deleted_file": False,
+            "binary": False,
+            "mode_change": False,
+        }
+    return files[path]
+
+
 def _parse_unified_diff(diff_text: str) -> dict[str, dict[str, object]]:
     files: dict[str, dict[str, object]] = {}
     current_path: str | None = None
+    header_path: str | None = None
     old_path: str | None = None
     in_header = False
 
@@ -156,31 +190,41 @@ def _parse_unified_diff(diff_text: str) -> dict[str, dict[str, object]]:
         if line.startswith("diff --git "):
             current_path = None
             old_path = None
+            header_path = _extract_diff_git_path(line)
+            if header_path:
+                _ensure_file_entry(files, header_path)
             in_header = True
             continue
-        if in_header and line.startswith("--- "):
-            raw_old = line[4:].strip()
-            old_path = None if raw_old == "/dev/null" else _strip_diff_prefix(raw_old, "a/")
+        if in_header:
+            if line.startswith(("old mode ", "new mode ")):
+                if header_path:
+                    _ensure_file_entry(files, header_path)["mode_change"] = True
+                continue
+            if line.startswith("deleted file mode "):
+                if header_path:
+                    _ensure_file_entry(files, header_path)["deleted_file"] = True
+                continue
+            if line.startswith("Binary files ") or line == "GIT binary patch":
+                if header_path:
+                    _ensure_file_entry(files, header_path)["binary"] = True
+                in_header = False
+                continue
+            if line.startswith("--- "):
+                raw_old = line[4:].strip()
+                old_path = None if raw_old == "/dev/null" else _strip_diff_prefix(raw_old, "a/")
+                continue
+            if line.startswith("+++ "):
+                raw_new = line[4:].strip()
+                deleted_file = raw_new == "/dev/null"
+                current_path = old_path if deleted_file else _strip_diff_prefix(raw_new, "b/")
+                if current_path:
+                    entry = _ensure_file_entry(files, current_path)
+                    if deleted_file:
+                        entry["deleted_file"] = True
+                in_header = False
+                continue
             continue
-        if in_header and line.startswith("+++ "):
-            raw_new = line[4:].strip()
-            deleted_file = raw_new == "/dev/null"
-            if deleted_file:
-                current_path = old_path
-            else:
-                current_path = _strip_diff_prefix(raw_new, "b/")
-            if current_path and current_path not in files:
-                files[current_path] = {
-                    "added": [],
-                    "deleted": [],
-                    "hunks": [],
-                    "deleted_file": deleted_file,
-                }
-            elif current_path and deleted_file:
-                files[current_path]["deleted_file"] = True
-            in_header = False
-            continue
-        if current_path is None or in_header:
+        if current_path is None:
             continue
         entry = files[current_path]
         if line.startswith("@@ "):
@@ -217,6 +261,7 @@ def redact_secrets(text: str) -> str:
 
         s = _URL_CRED_RE.sub(r"\1[REDACTED_USER]:[REDACTED_PASS]@", line)
         s = _AUTH_SCHEME_RE.sub(r"\1 [REDACTED]", s)
+        s = _KV_QUOTED_SECRET_RE.sub(r'\1\2"[REDACTED]"', s)
         s = _KV_SECRET_RE.sub(r"\1\2[REDACTED]", s)
         s = _KNOWN_TOKEN_RE.sub("[REDACTED_TOKEN]", s)
         out_lines.append(s)
@@ -231,6 +276,8 @@ def score_file(
     hunk_lines: list[str],
     *,
     deleted_file: bool = False,
+    binary: bool = False,
+    mode_change: bool = False,
     max_excerpt: int = DEFAULT_MAX_EXCERPT,
 ) -> dict[str, object]:
     score = 0
@@ -243,6 +290,10 @@ def score_file(
 
     if deleted_file:
         matched.append("deleted_file")
+    if binary:
+        matched.append("binary")
+    if mode_change:
+        matched.append("mode_change")
 
     if comment_only:
         matched.append("comment_only")
@@ -263,6 +314,8 @@ def score_file(
         total_changed = len(code_lines)
         if total_changed > 0:
             score += min(3, 1 + total_changed // 25)
+        elif binary or mode_change:
+            score += 1
 
     excerpt = redact_secrets("\n".join(hunk_lines))
     if len(excerpt) > max_excerpt:
@@ -275,13 +328,15 @@ def score_file(
         "added_lines": len(added_lines),
         "deleted_lines": len(deleted_lines),
         "deleted_file": deleted_file,
+        "binary": binary,
+        "mode_change": mode_change,
         "excerpt": excerpt,
     }
 
 
 def _collect_static_audit(
     repo: Path, changed_paths: set[str]
-) -> tuple[dict[str, list[dict[str, object]]], list[dict[str, object]]]:
+) -> tuple[dict[str, list[dict[str, object]]], list[dict[str, object]], str]:
     static_audit = _load_static_audit()
 
     findings_by_path: dict[str, list[dict[str, object]]] = {}
@@ -301,10 +356,13 @@ def _collect_static_audit(
                 findings_by_path.setdefault(rec["path"], []).append(
                     {"severity": f.severity, "rule": f.rule, "line": f.line}
                 )
-        return findings_by_path, gaps
+        return findings_by_path, gaps, "full_repo"
 
     # Non-POSIX fallback (e.g. Windows): scan changed regular non-symlink files inside repo
-    # using static_audit._scan_text so all rules stay aligned with audit_directory.
+    # using static_audit._scan_text and explicitly record the scope limitation.
+    gaps.append(
+        {"path": ".", "severity": "info", "rule": "gap:non-posix-changed-files-only", "line": 0}
+    )
     for rel_path in sorted(changed_paths):
         norm = rel_path.replace("\\", "/")
         cand_path = repo / rel_path
@@ -329,7 +387,7 @@ def _collect_static_audit(
                 gaps.append({"path": norm, **rec})
             else:
                 findings_by_path.setdefault(norm, []).append(rec)
-    return findings_by_path, gaps
+    return findings_by_path, gaps, "changed_files_only"
 
 
 def triage_repo(
@@ -363,8 +421,9 @@ def triage_repo(
 
     findings_by_path: dict[str, list[dict[str, object]]] = {}
     audit_gaps: list[dict[str, object]] = []
+    audit_scope = ""
     if with_static_audit:
-        findings_by_path, audit_gaps = _collect_static_audit(repo, set(parsed.keys()))
+        findings_by_path, audit_gaps, audit_scope = _collect_static_audit(repo, set(parsed.keys()))
 
     skipped_noise = 0
     scored: list[dict[str, object]] = []
@@ -384,6 +443,8 @@ def triage_repo(
             data["deleted"],  # type: ignore[arg-type]
             data["hunks"],  # type: ignore[arg-type]
             deleted_file=bool(data.get("deleted_file", False)),
+            binary=bool(data.get("binary", False)),
+            mode_change=bool(data.get("mode_change", False)),
             max_excerpt=max_excerpt,
         )
         item["repo"] = repo.name
@@ -414,6 +475,7 @@ def triage_repo(
         "candidates": scored[:top_n],
     }
     if with_static_audit:
+        out["static_audit_scope"] = audit_scope
         out["static_audit_total_findings"] = total_static
         out["static_audit_high_findings"] = total_high
         out["static_audit_gaps_total"] = len(audit_gaps)
@@ -445,6 +507,7 @@ def triage_repos(
     total_gaps = 0
     any_gaps_truncated = False
     all_gaps: list[dict[str, object]] = []
+    scopes: set[str] = set()
     repo_names: list[str] = []
     for r in repo_dirs:
         rep = triage_repo(
@@ -463,6 +526,7 @@ def triage_repos(
         total_skipped += int(rep["skipped_noise_files"])
         any_truncated = any_truncated or bool(rep["diff_truncated"])
         if with_static_audit:
+            scopes.add(str(rep.get("static_audit_scope", "")))
             total_static += int(rep.get("static_audit_total_findings", 0))
             total_high += int(rep.get("static_audit_high_findings", 0))
             total_gaps += int(rep.get("static_audit_gaps_total", 0))
@@ -481,6 +545,7 @@ def triage_repos(
         "candidates": all_cands[:top_n],
     }
     if with_static_audit:
+        out["static_audit_scope"] = next(iter(scopes)) if len(scopes) == 1 else "mixed"
         out["static_audit_total_findings"] = total_static
         out["static_audit_high_findings"] = total_high
         out["static_audit_gaps_total"] = total_gaps
@@ -503,9 +568,10 @@ def format_markdown(report: dict[str, object]) -> str:
         gaps_note = f"gaps={report.get('static_audit_gaps_total', 0)}"
         if report.get("static_audit_gaps_truncated"):
             gaps_note += " [truncated]"
+        scope_note = f"scope={report.get('static_audit_scope', 'unknown')}"
         lines.append(
             f"- static_audit: {report['static_audit_total_findings']} findings "
-            f"(high={report['static_audit_high_findings']}, {gaps_note})"
+            f"(high={report['static_audit_high_findings']}, {gaps_note}, {scope_note})"
         )
     lines.append("")
     cands = report["candidates"]
