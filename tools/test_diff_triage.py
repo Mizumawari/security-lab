@@ -122,6 +122,32 @@ class DiffTriageTest(unittest.TestCase):
             self.assertTrue(b_items[0]["static_findings"])
             self.assertTrue(any(s.startswith("static_audit(") for s in b_items[0]["signals"]))
 
+    def test_skips_generated_files_and_downgrades_comment_only_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._make_synthetic_repo(Path(tmp))
+            (repo / "openapi").mkdir()
+            (repo / "openapi" / "client.gen.go").write_text("package api\n", encoding="utf-8")
+            (repo / "auth" / "oracle.sol").write_text("contract O {}\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-q", "-m", "add generated and oracle")
+
+            (repo / "openapi" / "client.gen.go").write_text(
+                "package api\n// transferFrom withdraw hmac\nfunc A() {}\n", encoding="utf-8"
+            )
+            (repo / "auth" / "oracle.sol").write_text(
+                "contract O {}\n// onlyOwner delegatecall\n", encoding="utf-8"
+            )
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-q", "-m", "generated and comment only")
+
+            rep = diff_triage.triage_repo(repo, "HEAD~1", "HEAD", top_n=5)
+            paths = [c["path"] for c in rep["candidates"]]
+            self.assertNotIn("openapi/client.gen.go", paths)
+            self.assertIn("auth/oracle.sol", paths)
+            oracle = next(c for c in rep["candidates"] if c["path"] == "auth/oracle.sol")
+            self.assertEqual(oracle["score"], 0)
+            self.assertEqual(oracle["signals"], ["comment_only"])
+
 
 if __name__ == "__main__":
     unittest.main()

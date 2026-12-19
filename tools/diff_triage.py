@@ -31,12 +31,14 @@ _SECRET_REDACT_RE = re.compile(
 )
 
 _NOISE_PATH_RE = re.compile(
-    r"(?:^|/)(?:tests?|__tests__|spec|docs?|examples?|fixtures?|mocks?|benchmarks?)/"
+    r"(?:^|/)(?:tests?|__tests__|spec|docs?|examples?|fixtures?|mocks?|benchmarks?|generated|openapi)/"
     r"|(?:^|/)(?:test_[^/]+|[^/]+_test\.[^/]+|[^/]+\.(?:test|spec)\.[^/]+)$"
-    r"|\.(?:md|rst|txt|lock|png|jpg|jpeg|gif|svg|ico|pdf|csv|map)$"
+    r"|\.(?:gen\.[^/]+|pb\.go|md|rst|txt|lock|png|jpg|jpeg|gif|svg|ico|pdf|csv|map)$"
     r"|(?:^|/)(?:package-lock\.json|yarn\.lock|pnpm-lock\.yaml|Cargo\.lock|poetry\.lock)$",
     re.I,
 )
+
+_COMMENT_LINE_RE = re.compile(r"^\s*(?://|#|/\*|\*|\*/|$)")
 
 _PATH_SIGNALS: list[tuple[str, int, re.Pattern[str]]] = [
     ("auth_perm", 6, re.compile(r"(?:auth|perm|acl|role|rbac|guard|policy|oauth|jwt|session)", re.I)),
@@ -120,22 +122,30 @@ def score_file(
     score = 0
     matched: list[str] = []
 
-    for name, weight, pat in _PATH_SIGNALS:
-        if pat.search(rel_path):
-            score += weight
-            matched.append(f"path:{name}")
+    code_lines = [
+        ln for ln in (added_lines + deleted_lines) if not _COMMENT_LINE_RE.match(ln)
+    ]
+    comment_only = bool(added_lines or deleted_lines) and not code_lines
 
-    changed_text = "\n".join(added_lines + deleted_lines)
-    for name, weight, pat in _LINE_SIGNALS:
-        hits = len(pat.findall(changed_text))
-        if hits:
-            # Cap per-signal contribution so repetitive boilerplate does not dominate.
-            score += weight + min(hits - 1, 3)
-            matched.append(f"code:{name}({hits})")
+    if comment_only:
+        matched.append("comment_only")
+    else:
+        for name, weight, pat in _PATH_SIGNALS:
+            if pat.search(rel_path):
+                score += weight
+                matched.append(f"path:{name}")
 
-    total_changed = len(added_lines) + len(deleted_lines)
-    if total_changed > 0:
-        score += min(3, 1 + total_changed // 25)
+        changed_text = "\n".join(code_lines)
+        for name, weight, pat in _LINE_SIGNALS:
+            hits = len(pat.findall(changed_text))
+            if hits:
+                # Cap per-signal contribution so repetitive boilerplate does not dominate.
+                score += weight + min(hits - 1, 3)
+                matched.append(f"code:{name}({hits})")
+
+        total_changed = len(code_lines)
+        if total_changed > 0:
+            score += min(3, 1 + total_changed // 25)
 
     excerpt = _redact("\n".join(hunk_lines))
     if len(excerpt) > max_excerpt:
