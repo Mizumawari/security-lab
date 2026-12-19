@@ -181,12 +181,8 @@ def triage_repo(
     if with_static_audit:
         from tools import static_audit
 
-        raw_findings = static_audit.audit_directory(repo)
-        has_platform_gap = any(
-            static_audit.is_gap(f) and "platform" in f.rule for f in raw_findings
-        )
-        if not has_platform_gap:
-            for f in raw_findings:
+        if static_audit._boundary_supported():
+            for f in static_audit.audit_directory(repo):
                 if static_audit.is_gap(f):
                     continue
                 norm = f.path.replace("\\", "/")
