@@ -181,13 +181,39 @@ def triage_repo(
     if with_static_audit:
         from tools import static_audit
 
-        for f in static_audit.audit_directory(repo):
-            if static_audit.is_gap(f):
-                continue
-            norm = f.path.replace("\\", "/")
-            findings_by_path.setdefault(norm, []).append(
-                {"severity": f.severity, "rule": f.rule, "line": f.line}
-            )
+        raw_findings = static_audit.audit_directory(repo)
+        has_platform_gap = any(
+            static_audit.is_gap(f) and "platform" in f.rule for f in raw_findings
+        )
+        if not has_platform_gap:
+            for f in raw_findings:
+                if static_audit.is_gap(f):
+                    continue
+                norm = f.path.replace("\\", "/")
+                findings_by_path.setdefault(norm, []).append(
+                    {"severity": f.severity, "rule": f.rule, "line": f.line}
+                )
+        else:
+            # Fallback for non-POSIX hosts (e.g. Windows): scan only changed
+            # non-symlink files contained inside repo.
+            for rel_path in parsed:
+                cand_path = repo / rel_path
+                if not cand_path.is_file() or cand_path.is_symlink():
+                    continue
+                resolved = cand_path.resolve()
+                if not resolved.is_relative_to(repo):
+                    continue
+                if resolved.stat().st_size > static_audit.MAX_FILE_BYTES:
+                    continue
+                src = resolved.read_text(encoding="utf-8", errors="replace")
+                file_findings = list(static_audit.audit_secrets_source(rel_path, src))
+                if rel_path.endswith(".py"):
+                    file_findings.extend(static_audit.audit_python_source(rel_path, src))
+                if file_findings:
+                    findings_by_path[rel_path.replace("\\", "/")] = [
+                        {"severity": f.severity, "rule": f.rule, "line": f.line}
+                        for f in file_findings
+                    ]
 
     skipped_noise = 0
     scored: list[dict[str, object]] = []
