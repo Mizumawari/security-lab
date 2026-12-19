@@ -1,0 +1,102 @@
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from tools import diff_triage
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-C", str(repo), *args],
+        check=True,
+        capture_output=True,
+        timeout=15,
+    )
+
+
+class DiffTriageTest(unittest.TestCase):
+    def _make_synthetic_repo(self, root: Path) -> Path:
+        _git(root, "init", "-q")
+        _git(root, "config", "user.name", "Test")
+        _git(root, "config", "user.email", "test@example.invalid")
+
+        (root / "auth").mkdir()
+        (root / "ui").mkdir()
+        (root / "docs").mkdir()
+        (root / "tests").mkdir()
+
+        (root / "auth" / "permissions.py").write_text(
+            "def can_transfer(role):\n    return role == 'admin'\n", encoding="utf-8"
+        )
+        (root / "ui" / "banner.py").write_text("TITLE = 'hello'\n", encoding="utf-8")
+        (root / "docs" / "guide.md").write_text("# Guide\n", encoding="utf-8")
+        (root / "tests" / "test_ui.py").write_text("assert True\n", encoding="utf-8")
+        _git(root, "add", ".")
+        _git(root, "commit", "-q", "-m", "initial")
+
+        # Second commit: security-sensitive auth change + low-risk UI change + noise
+        (root / "auth" / "permissions.py").write_text(
+            "def can_transfer(role, token):\n"
+            "    # authorize subaccount transfer with hmac nonce verify_signature\n"
+            "    if role == 'read_only':\n"
+            "        return bypass_check(token)\n"
+            "    return True\n",
+            encoding="utf-8",
+        )
+        (root / "ui" / "banner.py").write_text("TITLE = 'welcome'\n", encoding="utf-8")
+        (root / "docs" / "guide.md").write_text("# Guide\nUpdated.\n", encoding="utf-8")
+        (root / "tests" / "test_ui.py").write_text("assert 1 == 1\n", encoding="utf-8")
+        _git(root, "add", ".")
+        _git(root, "commit", "-q", "-m", "update permissions and docs")
+        return root
+
+    def test_ranks_security_file_first_and_skips_noise(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._make_synthetic_repo(Path(tmp))
+            report = diff_triage.triage_repo(repo, "HEAD~1", "HEAD", top_n=5)
+            self.assertEqual(report["total_changed_files"], 4)
+            self.assertEqual(report["skipped_noise_files"], 2)
+            cands = report["candidates"]
+            self.assertEqual(len(cands), 2)
+            self.assertEqual(cands[0]["path"], "auth/permissions.py")
+            self.assertGreater(cands[0]["score"], cands[1]["score"])
+            self.assertTrue(any(s.startswith("path:auth_perm") for s in cands[0]["signals"]))
+            self.assertTrue(any(s.startswith("code:sig_nonce") for s in cands[0]["signals"]))
+
+    def test_rejects_flag_injection_refs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._make_synthetic_repo(Path(tmp))
+            for bad in ("--upload-pack=evil", "-n", "", "HEAD;rm"):
+                with self.assertRaises(ValueError):
+                    diff_triage.triage_repo(repo, bad, "HEAD")
+
+    def test_cli_json_output_and_redaction(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._make_synthetic_repo(Path(tmp))
+            (repo / "auth" / "permissions.py").write_text(
+                "api_key='SYNTHETIC_FAKE_TOKEN_123456'\n", encoding="utf-8"
+            )
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-q", "-m", "synthetic token test")
+
+            buf: list[str] = []
+            orig_print = print
+            try:
+                import builtins
+                builtins.print = lambda *a, **k: buf.append(" ".join(str(x) for x in a))
+                rc = diff_triage.main([str(repo), "--base", "HEAD~1", "--json"])
+            finally:
+                import builtins
+                builtins.print = orig_print
+
+            self.assertEqual(rc, 0)
+            out = json.loads("\n".join(buf))
+            self.assertEqual(out["candidates"][0]["path"], "auth/permissions.py")
+            self.assertNotIn("SYNTHETIC_FAKE_TOKEN_123456", out["candidates"][0]["excerpt"])
+            self.assertIn("[REDACTED]", out["candidates"][0]["excerpt"])
+
+
+if __name__ == "__main__":
+    unittest.main()
