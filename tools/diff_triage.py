@@ -61,10 +61,16 @@ _KNOWN_TOKEN_RE = re.compile(
 )
 
 _NOISE_PATH_RE = re.compile(
-    r"(?:^|/)(?:tests?|__tests__|spec|docs?|examples?|fixtures?|mocks?|benchmarks?|generated|openapi)/"
+    r"(?:^|/)(?:tests?|__tests__|__mocks__|__snapshots__|spec|docs?|examples?|fixtures?|mocks?|benchmarks?|generated|openapi|e2e|maestro|playwright|cypress|test[-_]?app|testdata)/"
     r"|(?:^|/)(?:test_[^/]+|[^/]+_test\.[^/]+|[^/]+\.(?:test|spec)\.[^/]+)$"
     r"|\.(?:gen\.[^/]+|pb\.go|md|rst|txt|lock|png|jpg|jpeg|gif|svg|ico|pdf|csv|map)$"
     r"|(?:^|/)(?:package-lock\.json|yarn\.lock|pnpm-lock\.yaml|Cargo\.lock|poetry\.lock)$",
+    re.I,
+)
+
+_FEAT_COMMIT_RE = re.compile(r"^(?:feat(?:\([^)]*\))?:|add\b|implement\b|introduce\b)", re.I)
+_FIX_HARDEN_COMMIT_RE = re.compile(
+    r"^(?:fix(?:\([^)]*\))?:|sec(?:urity)?(?:\([^)]*\))?:|harden\b|patch\b|audit\b|chore(?:\([^)]*\))?:\s*harden\b)|\bharden(?:ing|ed)?\b",
     re.I,
 )
 
@@ -269,6 +275,29 @@ def redact_secrets(text: str) -> str:
     return "\n".join(out_lines)
 
 
+def _classify_commit_intent(subjects: list[str]) -> dict[str, object]:
+    feat = 0
+    fix_harden = 0
+    other = 0
+    for subj in subjects:
+        s = subj.strip()
+        if not s:
+            continue
+        if _FEAT_COMMIT_RE.search(s):
+            feat += 1
+        elif _FIX_HARDEN_COMMIT_RE.search(s):
+            fix_harden += 1
+        else:
+            other += 1
+    if fix_harden > 0 and (feat == 0 or (fix_harden >= 3 and fix_harden >= 2 * feat)):
+        label = "hardening_heavy"
+    elif feat > 0:
+        label = "feature_active"
+    else:
+        label = "other"
+    return {"label": label, "feat": feat, "fix_harden": fix_harden, "other": other}
+
+
 def score_file(
     rel_path: str,
     added_lines: list[str],
@@ -283,13 +312,19 @@ def score_file(
     score = 0
     matched: list[str] = []
 
-    code_lines = [
-        ln for ln in (added_lines + deleted_lines) if not _COMMENT_LINE_RE.match(ln)
-    ]
-    comment_only = bool(added_lines or deleted_lines) and not code_lines
+    added_code = [ln for ln in added_lines if not _COMMENT_LINE_RE.match(ln)]
+    deleted_code = [ln for ln in deleted_lines if not _COMMENT_LINE_RE.match(ln)]
+    comment_only = bool(added_lines or deleted_lines) and not (added_code or deleted_code)
+    deletion_heavy = (
+        not deleted_file
+        and len(deleted_code) >= 5
+        and len(deleted_code) >= 2 * max(1, len(added_code))
+    )
 
     if deleted_file:
         matched.append("deleted_file")
+    elif deletion_heavy:
+        matched.append("deletion_heavy")
     if binary:
         matched.append("binary")
     if mode_change:
@@ -303,18 +338,24 @@ def score_file(
                 score += weight
                 matched.append(f"path:{name}")
 
-        changed_text = "\n".join(code_lines)
+        added_text = "\n".join(added_code)
+        deleted_text = "\n".join(deleted_code)
         for name, weight, pat in _LINE_SIGNALS:
-            hits = len(pat.findall(changed_text))
-            if hits:
+            add_hits = len(pat.findall(added_text))
+            del_hits = len(pat.findall(deleted_text))
+            if add_hits:
                 # Cap per-signal contribution so repetitive boilerplate does not dominate.
-                score += weight + min(hits - 1, 3)
-                matched.append(f"code:{name}({hits})")
+                score += weight + min(add_hits - 1, 3)
+                matched.append(f"code:{name}(+{add_hits})")
+            elif del_hits:
+                # Deleted-only code matches get reduced weight so removing legacy code
+                # does not outrank newly added production attack surface.
+                score += max(1, weight // 2)
+                matched.append(f"del:{name}(-{del_hits})")
 
-        total_changed = len(code_lines)
-        if total_changed > 0:
-            score += min(3, 1 + total_changed // 25)
-        elif binary or mode_change:
+        if added_code:
+            score += min(3, 1 + len(added_code) // 25)
+        elif deleted_code or binary or mode_change:
             score += 1
 
     excerpt = redact_secrets("\n".join(hunk_lines))
@@ -417,6 +458,13 @@ def triage_repo(
         timeout=timeout,
         max_bytes=max_diff_bytes,
     )
+    log_text, _ = _run_git(
+        repo,
+        ["log", "--format=%s", f"{base}..{head}"],
+        timeout=timeout,
+        max_bytes=65536,
+    )
+    commit_intent = _classify_commit_intent(log_text.splitlines())
     parsed = _parse_unified_diff(diff_text)
 
     findings_by_path: dict[str, list[dict[str, object]]] = {}
@@ -469,6 +517,7 @@ def triage_repo(
         "repo": repo.name,
         "base": base,
         "head": head,
+        "commit_intent": commit_intent,
         "total_changed_files": len(parsed),
         "skipped_noise_files": skipped_noise,
         "diff_truncated": diff_truncated,
@@ -509,6 +558,7 @@ def triage_repos(
     all_gaps: list[dict[str, object]] = []
     scopes: set[str] = set()
     repo_names: list[str] = []
+    commit_intents: dict[str, object] = {}
     for r in repo_dirs:
         rep = triage_repo(
             r,
@@ -522,6 +572,7 @@ def triage_repos(
             timeout=timeout,
         )
         repo_names.append(str(rep["repo"]))
+        commit_intents[str(rep["repo"])] = rep.get("commit_intent", {})
         total_changed += int(rep["total_changed_files"])
         total_skipped += int(rep["skipped_noise_files"])
         any_truncated = any_truncated or bool(rep["diff_truncated"])
@@ -539,6 +590,7 @@ def triage_repos(
         "repos": repo_names,
         "base": _validate_ref(base_ref),
         "head": _validate_ref(head_ref),
+        "commit_intents": commit_intents,
         "total_changed_files": total_changed,
         "skipped_noise_files": total_skipped,
         "diff_truncated": any_truncated,
@@ -562,6 +614,22 @@ def format_markdown(report: dict[str, object]) -> str:
         f"- Repos: {', '.join(str(r) for r in repos)}",  # type: ignore[union-attr]
         f"- Changed files: {report['total_changed_files']} (skipped noise: {report['skipped_noise_files']})",
     ]
+    if "commit_intents" in report and isinstance(report["commit_intents"], dict):
+        parts = []
+        for rname, info in report["commit_intents"].items():
+            if isinstance(info, dict):
+                parts.append(
+                    f"{rname}={info.get('label', 'other')}"
+                    f"(feat={info.get('feat', 0)},fix_harden={info.get('fix_harden', 0)},other={info.get('other', 0)})"
+                )
+        if parts:
+            lines.append(f"- Commit intent: {', '.join(parts)}")
+    elif "commit_intent" in report and isinstance(report["commit_intent"], dict):
+        info = report["commit_intent"]
+        lines.append(
+            f"- Commit intent: {info.get('label', 'other')} "
+            f"(feat={info.get('feat', 0)}, fix_harden={info.get('fix_harden', 0)}, other={info.get('other', 0)})"
+        )
     if report.get("diff_truncated"):
         lines.append("- WARNING: diff output exceeded byte cap and was truncated.")
     if "static_audit_total_findings" in report:
