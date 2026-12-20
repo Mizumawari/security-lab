@@ -224,6 +224,76 @@ class DiffTriageTest(unittest.TestCase):
             self.assertIn("ui/banner.py", by_path)
             self.assertTrue(by_path["ui/banner.py"]["mode_change"])
 
+    def test_added_code_outranks_deletion_heavy_cleanup(self):
+        added_item = diff_triage.score_file(
+            "crypto/signer.py",
+            [
+                "def sign_v2(msg, nonce):",
+                "    return verify_signature(msg, nonce)",
+            ],
+            [],
+            [],
+        )
+        deleted_item = diff_triage.score_file(
+            "crypto/legacy_signer.py",
+            ["# cleaned up"],
+            [
+                "def old_sign(msg, nonce):",
+                "    hmac_check(nonce)",
+                "    verify_signature(msg, nonce)",
+                "    deadline_check(nonce)",
+                "    chainId_check(nonce)",
+                "    return True",
+            ],
+            [],
+        )
+        self.assertGreater(added_item["score"], deleted_item["score"])
+        self.assertTrue(any(s.startswith("code:sig_nonce(+") for s in added_item["signals"]))
+        self.assertTrue(any(s.startswith("del:sig_nonce(-") for s in deleted_item["signals"]))
+        self.assertIn("deletion_heavy", deleted_item["signals"])
+
+    def test_skips_e2e_maestro_and_test_app_noise_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._make_synthetic_repo(Path(tmp))
+            for rel in (
+                "apps/mobile/maestro/e2e/transfer.yaml",
+                "apps/test-app/src/signing.ts",
+                "packages/core/__mocks__/wallet.ts",
+                "pkg/testdata/withdraw.json",
+            ):
+                p = repo / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("transferFrom withdraw nonce\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-q", "-m", "feat: add e2e and mock files")
+
+            rep = diff_triage.triage_repo(repo, "HEAD~1", "HEAD", top_n=10)
+            self.assertEqual(rep["total_changed_files"], 4)
+            self.assertEqual(rep["skipped_noise_files"], 4)
+            self.assertEqual(rep["candidates"], [])
+            self.assertEqual(rep["commit_intent"]["label"], "feature_active")
+
+    def test_commit_intent_detects_hardening_heavy_range(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._make_synthetic_repo(Path(tmp))
+            for i, msg in enumerate(
+                (
+                    "fix: reject non-canonical encoding",
+                    "chore: harden protocol validation",
+                    "fix: bound zk response range",
+                )
+            ):
+                (repo / "ui" / "banner.py").write_text(f"TITLE = 'v{i}'\n", encoding="utf-8")
+                _git(repo, "add", ".")
+                _git(repo, "commit", "-q", "-m", msg)
+
+            rep = diff_triage.triage_repo(repo, "HEAD~3", "HEAD", top_n=5)
+            self.assertEqual(rep["commit_intent"]["label"], "hardening_heavy")
+            self.assertEqual(rep["commit_intent"]["fix_harden"], 3)
+            self.assertEqual(rep["commit_intent"]["feat"], 0)
+            md = diff_triage.format_markdown(rep)
+            self.assertIn("hardening_heavy", md)
+
 
 if __name__ == "__main__":
     unittest.main()
